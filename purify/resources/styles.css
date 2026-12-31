@@ -113,9 +113,20 @@ window.purify-window {
 }
 
 button.purify-card-interactive {
-  padding: 16px;
+  padding: 0;
+  border: none;
+  background: transparent;
   text-align: left;
   box-shadow: none;
+}
+
+button.purify-card-interactive:hover {
+  background: transparent;
+}
+
+button.purify-card-interactive:hover > .purify-card-interactive {
+  background-color: #252B35;
+  border-color: #3A4352;
 }
 
 button.purify-row-btn {
@@ -391,34 +402,7 @@ window.purify-window.purify-light .purify-list-box {
   border-color: #D9E0EA;
 }
 
-window.purify-window.purify-light button.purify-card-interactive {
-  padding: 16px;
-  text-align: left;
-  box-shadow: none;
-}
-
-button.purify-row-btn {
-  background-color: transparent;
-  border: none;
-  border-radius: 0;
-  padding: 12px 14px;
-  border-bottom: 1px solid #252B35;
-  box-shadow: none;
-}
-
-button.purify-row-btn:hover {
-  background-color: #222832;
-}
-
-window.purify-window.purify-light button.purify-row-btn {
-  border-bottom-color: #E6EBF2;
-}
-
-window.purify-window.purify-light button.purify-row-btn:hover {
-  background-color: #F2F5F9;
-}
-
-.purify-hero-card {
+window.purify-window.purify-light .purify-hero-card {
   background: linear-gradient(145deg, #FFFFFF 0%, #F0F4F9 100%);
   border-color: #CFD8E5;
 }
