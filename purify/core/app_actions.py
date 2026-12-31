@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import configparser
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -183,11 +185,119 @@ def _simulate_apt_removal(pkg_name: str) -> list[str]:
         return [pkg_name]
 
 
+def _extract_exec_binary(desktop_path: str) -> str:
+    """Read the executable path from a .desktop entry's Exec= line."""
+    p = Path(desktop_path)
+    if not p.is_file():
+        return ""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(p, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return ""
+    if not parser.has_section("Desktop Entry"):
+        return ""
+    raw = parser["Desktop Entry"].get("Exec", "").strip()
+    if not raw:
+        return ""
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    for tok in tokens:
+        if tok.startswith("%") or tok == "env":
+            continue
+        if "=" in tok and not tok.startswith("/"):
+            continue
+        return tok
+    return ""
+
+
+def resolve_opt_app_dir(exec_path: str) -> Path | None:
+    """Return `/opt/<app-name>` ONLY for direct non-symlink subdirectories of /opt."""
+    if not exec_path or not exec_path.startswith("/opt/"):
+        return None
+    parts = Path(exec_path).parts
+    # Must be ('/', 'opt', '<app-dir>', ...) — at least 4 parts for a binary inside /opt/<app-dir>/
+    if len(parts) < 3:
+        return None
+    app_dir_name = parts[2]
+    if not app_dir_name or app_dir_name in (".", ".."):
+        return None
+    candidate = Path("/opt") / app_dir_name
+    # Refuse /opt itself, symlinks, or anything outside /opt.
+    if candidate.parent != Path("/opt") or candidate.is_symlink():
+        return None
+    return candidate
+
+
+def _preview_manual_or_opt_removal(app: InstalledApp) -> RemovalPlan | None:
+    """Build a safe removal plan for standalone /opt/<app> installs or user AppImages."""
+    exec_bin = _extract_exec_binary(app.install_path)
+    if not exec_bin:
+        return None
+
+    # Case A: Standalone app under /opt/<app-dir>/ (e.g. /opt/balena-etcher/balena-etcher)
+    opt_dir = resolve_opt_app_dir(exec_bin)
+    if opt_dir is not None and opt_dir.exists():
+        # Double-check neither the /opt dir nor desktop file belongs to a dpkg package.
+        if resolve_apt_package_for_desktop(str(opt_dir)) or resolve_apt_package_for_desktop(app.install_path):
+            return None
+        targets = [str(opt_dir)]
+        if app.install_path and Path(app.install_path).is_file():
+            targets.append(app.install_path)
+        pkexec = shutil.which("pkexec") or "/usr/bin/pkexec"
+        rm_bin = shutil.which("rm") or "/bin/rm"
+        cmd = [pkexec, rm_bin, "-rf", "--", *targets]
+        return RemovalPlan(
+            app=app,
+            supported=True,
+            blocked=False,
+            package_id=opt_dir.name,
+            command_preview=f"pkexec rm -rf -- {' '.join(targets)}",
+            affected_packages=targets,
+            requires_auth=True,
+            reversible=False,
+            command=cmd,
+        )
+
+    # Case B: User AppImage inside home directory
+    exec_path = Path(exec_bin)
+    if (
+        exec_bin.lower().endswith(".appimage")
+        and exec_path.is_file()
+        and not exec_path.is_symlink()
+        and is_within_root(exec_path, Path.home())
+    ):
+        targets = [str(exec_path)]
+        if app.install_path and is_within_root(Path(app.install_path), Path.home()):
+            targets.append(app.install_path)
+        gio = shutil.which("gio") or "/usr/bin/gio"
+        cmd = [gio, "trash", *targets]
+        return RemovalPlan(
+            app=app,
+            supported=True,
+            blocked=False,
+            package_id=exec_path.name,
+            command_preview=f"gio trash {' '.join(targets)}",
+            affected_packages=targets,
+            requires_auth=False,
+            reversible=True,
+            command=cmd,
+        )
+
+    return None
+
+
 def preview_app_removal(app: InstalledApp) -> RemovalPlan:
     """Build a safe, validated removal plan (never executes anything)."""
     if app.source == "APT":
         pkg_name = app.package_name or resolve_apt_package_for_desktop(app.install_path)
         if not pkg_name or not is_valid_package_name(pkg_name):
+            # Fallback: check if this .desktop entry actually launches a manual /opt app or AppImage
+            manual_plan = _preview_manual_or_opt_removal(app)
+            if manual_plan is not None:
+                return manual_plan
             return RemovalPlan(
                 app=app,
                 supported=False,
@@ -276,6 +386,11 @@ def preview_app_removal(app: InstalledApp) -> RemovalPlan:
             command=[flatpak_bin, "uninstall", "-y", app_id],
         )
 
+    if app.source in ("Manual", "AppImage"):
+        manual_plan = _preview_manual_or_opt_removal(app)
+        if manual_plan is not None:
+            return manual_plan
+
     return RemovalPlan(
         app=app,
         supported=False,
@@ -350,6 +465,11 @@ def verify_removal_output(plan: RemovalPlan, stdout: str, stderr: str) -> tuple[
     elif plan.app.source == "Flatpak":
         if _is_flatpak_still_installed(plan.package_id):
             return False, f"Flatpak '{plan.package_id}' is still installed after removal."
+
+    elif plan.app.source in ("Manual", "AppImage") or plan.command_preview.startswith(("pkexec rm ", "gio trash ")):
+        still_there = [p for p in plan.affected_packages if Path(p).exists()]
+        if still_there:
+            return False, f"Some files still remain after removal: {', '.join(still_there)}"
 
     return True, f"Verified removed: {plan.app.name} ({plan.package_id})."
 

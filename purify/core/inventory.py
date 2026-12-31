@@ -76,7 +76,7 @@ def _detect_source_from_desktop(desktop_path: Path, exec_cmd: str) -> str:
         return "Flatpak"
     if ".AppImage" in exec_cmd or ".appimage" in exec_cmd.lower():
         return "AppImage"
-    if p_str.startswith(str(Path.home())):
+    if p_str.startswith(str(Path.home())) or exec_cmd.strip().strip('"').startswith("/opt/"):
         return "Manual"
     return "APT"
 

@@ -13,6 +13,7 @@ from purify.core.app_actions import (
     find_app_caches,
     parse_dpkg_search_line,
     preview_app_removal,
+    resolve_opt_app_dir,
     verify_removal_output,
 )
 from purify.core.inventory import InstalledApp
@@ -216,6 +217,12 @@ class AppActionsTests(unittest.TestCase):
         ok, msg = verify_removal_output(plan, "Package 'xterm' is not installed, so not removed\n", "")
         self.assertFalse(ok)
         self.assertIn("nothing was removed", msg.lower())
+
+    def test_resolve_opt_app_dir_safety(self) -> None:
+        self.assertEqual(resolve_opt_app_dir("/opt/balena-etcher/balena-etcher"), Path("/opt/balena-etcher"))
+        self.assertIsNone(resolve_opt_app_dir("/opt/"))
+        self.assertIsNone(resolve_opt_app_dir("/usr/bin/python3"))
+        self.assertIsNone(resolve_opt_app_dir("/opt/../etc/passwd"))
 
 
 if __name__ == "__main__":
