@@ -24,6 +24,12 @@ from purify.core.app_actions import (
     find_app_caches,
     open_in_file_manager,
     preview_app_removal,
+    resolve_apt_package_for_desktop,
+)
+from purify.core.dependencies import (
+    PackageRelationships,
+    build_package_to_app_names,
+    get_package_relationships,
 )
 from purify.core.formatting import format_bytes, format_duration, format_timestamp
 from purify.core.history import HistoryEntry, HistoryStore
@@ -79,6 +85,7 @@ class ApplicationsPage(Gtk.Box):
         self._source_filter = "All"
         self._selected_app: InstalledApp | None = None
         self._selected_caches: list[AppCacheInfo] = []
+        self._selected_rels: PackageRelationships | None = None
 
         # Left pane: header, search, clickable list
         left_scroll = Gtk.ScrolledWindow()
@@ -230,20 +237,48 @@ class ApplicationsPage(Gtk.Box):
             return
         self._selected_app = app
         self._selected_caches = []
-        self._render_details(app, caches=None)
-        threading.Thread(target=self._load_app_caches_worker, args=(app,), daemon=True).start()
+        self._selected_rels = None
+        self._render_details(app, caches=None, rels=None)
+        threading.Thread(target=self._load_app_meta_worker, args=(app,), daemon=True).start()
 
     def _load_app_caches_worker(self, app: InstalledApp) -> None:
         caches = find_app_caches(app)
         GLib.idle_add(self._on_app_caches_loaded, app, caches)
 
+    def _load_app_meta_worker(self, app: InstalledApp) -> None:
+        caches = find_app_caches(app)
+        rels: PackageRelationships | None = None
+        if app.source == "APT":
+            pkg = app.package_name or resolve_apt_package_for_desktop(app.install_path)
+            if pkg:
+                rels = get_package_relationships(pkg, max_items=24)
+        GLib.idle_add(self._on_app_meta_loaded, app, caches, rels)
+
+    def _on_app_meta_loaded(
+        self,
+        app: InstalledApp,
+        caches: list[AppCacheInfo],
+        rels: PackageRelationships | None,
+    ) -> bool:
+        if self._selected_app is not None and self._selected_app.app_id == app.app_id:
+            self._selected_caches = caches
+            self._selected_rels = rels
+            self._render_details(app, caches=caches, rels=rels)
+        return False
+
     def _on_app_caches_loaded(self, app: InstalledApp, caches: list[AppCacheInfo]) -> bool:
         if self._selected_app is not None and self._selected_app.app_id == app.app_id:
             self._selected_caches = caches
-            self._render_details(app, caches=caches)
+            self._render_details(app, caches=caches, rels=self._selected_rels)
         return False
 
-    def _render_details(self, app: InstalledApp, *, caches: list[AppCacheInfo] | None) -> None:
+    def _render_details(
+        self,
+        app: InstalledApp,
+        *,
+        caches: list[AppCacheInfo] | None,
+        rels: PackageRelationships | None = None,
+    ) -> None:
         _clear_box(self._details)
 
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -337,6 +372,40 @@ class ApplicationsPage(Gtk.Box):
         clear_btn.connect("clicked", lambda _b: self._confirm_clear_cache(app, list(caches or [])))
         cache_card.append(clear_btn)
         wrap.append(cache_card)
+
+        # Dependencies card (APT apps)
+        if app.source == "APT":
+            dep_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            dep_card.add_css_class("purify-card")
+            d_title = Gtk.Label(label="USES PACKAGES (DEPENDENCIES)", xalign=0)
+            d_title.add_css_class("purify-nav-section-label")
+            d_title.set_margin_start(0)
+            d_title.set_margin_top(0)
+            dep_card.append(d_title)
+
+            if rels is None:
+                loading_lbl = Gtk.Label(label="Checking package dependencies…", xalign=0)
+                loading_lbl.add_css_class("purify-brand-tagline")
+                dep_card.append(loading_lbl)
+            else:
+                owner_lbl = Gtk.Label(label=f"Package: {rels.package_name}", xalign=0)
+                owner_lbl.add_css_class("purify-mono")
+                owner_lbl.set_selectable(True)
+                dep_card.append(owner_lbl)
+                if rels.depends_on_packages:
+                    deps_text = ", ".join(rels.depends_on_packages[:20])
+                    if len(rels.depends_on_packages) > 20:
+                        deps_text += f" (+{len(rels.depends_on_packages) - 20} more)"
+                    dl = Gtk.Label(label=deps_text, xalign=0)
+                    dl.add_css_class("purify-brand-tagline")
+                    dl.set_wrap(True)
+                    dl.set_selectable(True)
+                    dep_card.append(dl)
+                else:
+                    empty_dl = Gtk.Label(label="No direct installed dependencies reported.", xalign=0)
+                    empty_dl.add_css_class("purify-brand-tagline")
+                    dep_card.append(empty_dl)
+            wrap.append(dep_card)
 
         # Actions
         open_btn = Gtk.Button(label="Open location")
@@ -499,9 +568,12 @@ class PackagesPage(Gtk.Box):
         self._history = history
         self._on_refresh_needed = on_refresh_needed
         self._packages: list[PackageInfo] = []
+        self._apps: list[InstalledApp] = []
+        self._pkg_to_apps: dict[str, list[str]] = {}
         self._query = ""
         self._filter = "All"
         self._selected_pkg: PackageInfo | None = None
+        self._selected_rels: PackageRelationships | None = None
 
         # Left pane: header, search/filter, virtualized ListView
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -647,7 +719,17 @@ class PackagesPage(Gtk.Box):
 
     def set_inventory(self, inv: InventorySnapshot) -> None:
         self._packages = list(inv.packages)
+        self._apps = list(inv.apps)
         self._render()
+        threading.Thread(target=self._build_app_map_worker, args=(list(inv.apps),), daemon=True).start()
+
+    def _build_app_map_worker(self, apps: list[InstalledApp]) -> None:
+        mapping = build_package_to_app_names(apps)
+        GLib.idle_add(self._set_app_map, mapping)
+
+    def _set_app_map(self, mapping: dict[str, list[str]]) -> bool:
+        self._pkg_to_apps = mapping
+        return False
 
     def _on_search(self, entry: Gtk.SearchEntry) -> None:
         self._query = entry.get_text().strip().lower()
@@ -691,9 +773,31 @@ class PackagesPage(Gtk.Box):
         if item is None:
             return
         self._selected_pkg = item.pkg
-        self._render_details(item.pkg)
+        self._selected_rels = None
+        self._render_details(item.pkg, rels=None)
+        pkg_id = self._pkg_id(item.pkg)
+        threading.Thread(
+            target=self._load_pkg_rels_worker,
+            args=(item.pkg, pkg_id, dict(self._pkg_to_apps)),
+            daemon=True,
+        ).start()
 
-    def _render_details(self, pkg: PackageInfo) -> None:
+    def _load_pkg_rels_worker(
+        self,
+        pkg: PackageInfo,
+        pkg_id: str,
+        pkg_to_apps: dict[str, list[str]],
+    ) -> None:
+        rels = get_package_relationships(pkg_id, pkg_to_apps=pkg_to_apps, max_items=24)
+        GLib.idle_add(self._on_pkg_rels_loaded, pkg, rels)
+
+    def _on_pkg_rels_loaded(self, pkg: PackageInfo, rels: PackageRelationships) -> bool:
+        if self._selected_pkg is not None and self._selected_pkg.name == pkg.name and self._selected_pkg.architecture == pkg.architecture:
+            self._selected_rels = rels
+            self._render_details(pkg, rels=rels)
+        return False
+
+    def _render_details(self, pkg: PackageInfo, *, rels: PackageRelationships | None = None) -> None:
         _clear_box(self._details)
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         wrap.set_margin_top(24)
@@ -746,6 +850,56 @@ class PackagesPage(Gtk.Box):
             info_card.append(kl)
             info_card.append(vl)
         wrap.append(info_card)
+
+        # Relationships card: Who uses this package & what it depends on
+        rel_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        rel_card.add_css_class("purify-card")
+
+        used_title = Gtk.Label(label="USED BY (APPS & PACKAGES)", xalign=0)
+        used_title.add_css_class("purify-nav-section-label")
+        used_title.set_margin_start(0)
+        used_title.set_margin_top(0)
+        rel_card.append(used_title)
+
+        if rels is None:
+            rl = Gtk.Label(label="Checking reverse dependencies…", xalign=0)
+            rl.add_css_class("purify-brand-tagline")
+            rel_card.append(rl)
+        else:
+            if rels.used_by_apps:
+                apps_lbl = Gtk.Label(label="Apps: " + ", ".join(rels.used_by_apps), xalign=0)
+                apps_lbl.add_css_class("purify-accent")
+                apps_lbl.set_wrap(True)
+                apps_lbl.set_selectable(True)
+                rel_card.append(apps_lbl)
+            if rels.used_by_packages:
+                pkgs_lbl = Gtk.Label(label="Packages: " + ", ".join(rels.used_by_packages[:20]), xalign=0)
+                pkgs_lbl.add_css_class("purify-mono")
+                pkgs_lbl.set_wrap(True)
+                pkgs_lbl.set_selectable(True)
+                rel_card.append(pkgs_lbl)
+            if not rels.used_by_apps and not rels.used_by_packages:
+                none_lbl = Gtk.Label(label="No installed package directly requires this.", xalign=0)
+                none_lbl.add_css_class("purify-brand-tagline")
+                rel_card.append(none_lbl)
+
+            dep_title = Gtk.Label(label="DEPENDS ON", xalign=0)
+            dep_title.add_css_class("purify-nav-section-label")
+            dep_title.set_margin_start(0)
+            dep_title.set_margin_top(6)
+            rel_card.append(dep_title)
+            if rels.depends_on_packages:
+                dl = Gtk.Label(label=", ".join(rels.depends_on_packages[:20]), xalign=0)
+                dl.add_css_class("purify-mono")
+                dl.add_css_class("purify-muted")
+                dl.set_wrap(True)
+                dl.set_selectable(True)
+                rel_card.append(dl)
+            else:
+                dl_none = Gtk.Label(label="None reported.", xalign=0)
+                dl_none.add_css_class("purify-brand-tagline")
+                rel_card.append(dl_none)
+        wrap.append(rel_card)
 
         # Actions
         if pkg.is_upgradable and pkg.status == "installed":
