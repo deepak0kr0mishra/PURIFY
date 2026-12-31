@@ -129,6 +129,33 @@ def _installed_flatpak_ids() -> set[str] | None:
         return None
 
 
+def _live_apt_residual_packages() -> list[str] | None:
+    """Query dpkg-query directly for live residual-config (`rc`) packages (never stale)."""
+    dq = shutil.which("dpkg-query")
+    if not dq:
+        return None
+    try:
+        proc = subprocess.run(
+            [dq, "-W", "-f=${db:Status-Abbrev}\t${Package}\n"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        res: list[str] = []
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[0].strip().startswith("rc"):
+                pkg = parts[1].strip()
+                if is_valid_package_name(pkg):
+                    res.append(pkg)
+        return res
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def scan_leftovers(
     *,
     apps: Iterable[InstalledApp],
@@ -143,22 +170,26 @@ def scan_leftovers(
     candidates: list[LeftoverCandidate] = []
     warnings: list[str] = []
 
-    # 1. Confirmed residual APT package configs (rc state)
-    for pkg in packages:
-        if pkg.status != "residual-config":
-            continue
-        if pkg.name in excluded:
+    # 1. Confirmed residual APT package configs (rc state) — prefer live dpkg-query
+    live_residuals = _live_apt_residual_packages() if check_system_tools else None
+    if live_residuals is not None:
+        residual_names = live_residuals
+    else:
+        residual_names = [p.name for p in packages if p.status == "residual-config"]
+
+    for pkg_name in residual_names:
+        if pkg_name in excluded:
             continue
         candidates.append(
             LeftoverCandidate(
-                item_id=f"apt-rc:{pkg.name}",
-                name=pkg.name,
-                path=f"APT residual config ({pkg.name})",
+                item_id=f"apt-rc:{pkg_name}",
+                name=pkg_name,
+                path=f"APT residual config ({pkg_name})",
                 kind="apt-residual",
                 confidence="Confirmed residual",
                 reason="Package was removed earlier, leaving system configuration files behind.",
                 size_bytes=0,
-                package_name=pkg.name,
+                package_name=pkg_name,
                 requires_auth=True,
             )
         )
@@ -293,4 +324,9 @@ def purge_apt_residual(pkg_name: str) -> tuple[bool, bool, str]:
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or f"dpkg exited {proc.returncode}").strip()
         return False, False, msg[:240]
+
+    # Verify package is no longer in `rc` state.
+    live = _live_apt_residual_packages()
+    if live is not None and pkg_name in live:
+        return False, False, f"Residual config for '{pkg_name}' is still present after purge."
     return True, False, f"Purged residual config for {pkg_name}."

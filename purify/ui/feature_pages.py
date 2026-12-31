@@ -278,8 +278,9 @@ class LeftoversPage(Gtk.ScrolledWindow):
         dlg.add_response("ok", "OK")
         dlg.present(self.get_root())
         if ok:
-            self._on_refresh_needed()
+            # Refresh leftovers immediately from live dpkg-query (never stale inventory!)
             self.start_scan()
+            self._on_refresh_needed()
         return False
 
 
@@ -297,6 +298,8 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         self._current_root = Path.home()
         self._cancel_event: threading.Event | None = None
         self._dup_cancel: threading.Event | None = None
+        self._has_auto_scanned = False
+        self._min_dup_bytes = 100_000
 
         container = _page_container()
         self.set_child(container)
@@ -333,20 +336,26 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         self._path_lbl.set_ellipsize(3)
         ctrl.append(self._path_lbl)
 
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_visible(False)
+        ctrl.append(self._spinner)
+
         up_btn = Gtk.Button(label="Up")
         up_btn.add_css_class("purify-btn-secondary")
         up_btn.connect("clicked", lambda _b: self._go_up())
         ctrl.append(up_btn)
 
-        home_btn = Gtk.Button(label="Home")
-        home_btn.add_css_class("purify-btn-secondary")
-        home_btn.connect("clicked", lambda _b: self.scan_folder(Path.home()))
-        ctrl.append(home_btn)
-
-        dl_btn = Gtk.Button(label="Downloads")
-        dl_btn.add_css_class("purify-btn-secondary")
-        dl_btn.connect("clicked", lambda _b: self.scan_folder(Path.home() / "Downloads"))
-        ctrl.append(dl_btn)
+        for label, target in (
+            ("Home", Path.home()),
+            ("Downloads", Path.home() / "Downloads"),
+            ("Pictures", Path.home() / "Pictures"),
+            ("Videos", Path.home() / "Videos"),
+        ):
+            if target.is_dir():
+                b = Gtk.Button(label=label)
+                b.add_css_class("purify-btn-secondary")
+                b.connect("clicked", lambda _b, p=target: self.scan_folder(p))
+                ctrl.append(b)
 
         self._scan_dir_btn = Gtk.Button(label="Analyze folder")
         self._scan_dir_btn.add_css_class("purify-btn-primary")
@@ -360,19 +369,31 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         ctrl.append(self._cancel_btn)
         container.append(ctrl)
 
+        self._status_lbl = Gtk.Label(label="Select a folder above or click Analyze folder.", xalign=0)
+        self._status_lbl.add_css_class("purify-brand-tagline")
+        container.append(self._status_lbl)
+
         # Sub-tabs: Folders | Largest files | Duplicate files
         self._stack = Gtk.Stack()
         self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         switcher = Gtk.StackSwitcher(stack=self._stack)
         switcher.set_halign(Gtk.Align.START)
 
-        dup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        dup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         dup_row.append(switcher)
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
         dup_row.append(spacer)
-        self._dup_btn = Gtk.Button(label="Find duplicates (≥ 1 MB)")
-        self._dup_btn.add_css_class("purify-btn-secondary")
+
+        self._dup_min_dd = Gtk.DropDown(
+            model=Gtk.StringList.new(["≥ 10 KB", "≥ 100 KB", "≥ 1 MB", "≥ 10 MB"])
+        )
+        self._dup_min_dd.set_selected(1)  # default ≥ 100 KB
+        self._dup_min_dd.connect("notify::selected", self._on_dup_min_changed)
+        dup_row.append(self._dup_min_dd)
+
+        self._dup_btn = Gtk.Button(label="Find duplicates")
+        self._dup_btn.add_css_class("purify-btn-primary")
         self._dup_btn.connect("clicked", lambda _b: self.start_duplicate_scan())
         dup_row.append(self._dup_btn)
         container.append(dup_row)
@@ -438,6 +459,17 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
             row.append(sz)
             self._legend.append(row)
 
+    def _on_dup_min_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        sizes = (10_000, 100_000, 1_000_000, 10_000_000)
+        idx = dd.get_selected()
+        self._min_dup_bytes = sizes[idx] if 0 <= idx < len(sizes) else 100_000
+
+    def ensure_initial_scan(self) -> None:
+        if not self._has_auto_scanned:
+            self._has_auto_scanned = True
+            default_dir = Path.home() / "Downloads"
+            self.scan_folder(default_dir if default_dir.is_dir() else Path.home())
+
     def _go_up(self) -> None:
         parent = self._current_root.parent
         if parent != self._current_root:
@@ -459,6 +491,9 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         self._cancel_event = threading.Event()
         self._scan_dir_btn.set_sensitive(False)
         self._cancel_btn.set_visible(True)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._status_lbl.set_label(f"Analyzing {path}…")
         ev = self._cancel_event
         threading.Thread(
             target=self._folder_worker,
@@ -473,6 +508,15 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
     def _on_folder_done(self, res: DirectoryScanResult) -> bool:
         self._scan_dir_btn.set_sensitive(True)
         self._cancel_btn.set_visible(False)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        status = (
+            f"Cancelled scan of {res.root}"
+            if res.cancelled
+            else f"{len(res.children)} items · {format_bytes(res.total_bytes)} measured in {res.root}"
+            + (" (partial)" if res.partial else "")
+        )
+        self._status_lbl.set_label(status)
         _clear_box(self._folders_box)
         _clear_box(self._largest_box)
 
@@ -559,6 +603,11 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         self._dup_cancel = threading.Event()
         self._dup_btn.set_sensitive(False)
         self._cancel_btn.set_visible(True)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._status_lbl.set_label(
+            f"Searching for duplicate files (≥ {format_bytes(self._min_dup_bytes)}) in {self._current_root}…"
+        )
         self._stack.set_visible_child_name("duplicates")
         _clear_box(self._dups_box)
         self._dups_box.append(
@@ -570,17 +619,22 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
         )
         threading.Thread(
             target=self._dup_worker,
-            args=(self._current_root, self._dup_cancel),
+            args=(self._current_root, self._min_dup_bytes, self._dup_cancel),
             daemon=True,
         ).start()
 
-    def _dup_worker(self, path: Path, ev: threading.Event) -> None:
-        res = find_duplicate_files(path, cancel_event=ev)
+    def _dup_worker(self, path: Path, min_bytes: int, ev: threading.Event) -> None:
+        res = find_duplicate_files(path, min_size_bytes=min_bytes, cancel_event=ev)
         GLib.idle_add(self._on_dup_done, res)
 
     def _on_dup_done(self, res: DuplicateScanResult) -> bool:
         self._dup_btn.set_sensitive(True)
         self._cancel_btn.set_visible(False)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        self._status_lbl.set_label(
+            f"Duplicate scan done: {len(res.groups)} groups · {format_bytes(res.total_wasted_bytes)} potentially wasted ({res.files_scanned:,} files checked)"
+        )
         _clear_box(self._dups_box)
 
         if not res.groups:

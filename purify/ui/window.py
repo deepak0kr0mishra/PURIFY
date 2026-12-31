@@ -146,6 +146,8 @@ class PurifyWindow(Adw.ApplicationWindow):
             self._sidebar.select_page(page_id)
             if page_id == "history":
                 self._refresh_history()
+            elif page_id == "storage":
+                self._storage_page.ensure_initial_scan()
 
     def _apply_settings(self, settings: PurifySettings, *, persist: bool = True) -> None:
         self._settings = settings

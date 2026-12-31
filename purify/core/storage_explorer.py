@@ -206,14 +206,16 @@ def _hash_file(path: Path, *, max_bytes: int | None = None) -> str | None:
 def find_duplicate_files(
     root: Path,
     *,
-    min_size_bytes: int = 1_000_000,
-    max_files: int = 40_000,
+    min_size_bytes: int = 100_000,
+    max_files: int = 60_000,
     cancel_event: threading.Event | None = None,
+    skip_noise_dirs: bool = True,
 ) -> DuplicateScanResult:
     """Fast 3-stage duplicate file finder: size -> 64 KB hash -> full SHA-256."""
     if not root.is_dir() or is_virtual_fs_path(root):
         return DuplicateScanResult(root=root, partial=True)
 
+    noise_dirs = {".git", "node_modules", "__pycache__", ".cache", "Trash"} if skip_noise_dirs else set()
     by_size: dict[int, list[Path]] = defaultdict(list)
     seen_inodes: set[tuple[int, int]] = set()
     files_scanned = 0
@@ -231,7 +233,7 @@ def find_duplicate_files(
             cancelled = True
             break
         cur, depth = stack.pop()
-        if depth > 10 or files_scanned >= max_files:
+        if depth > 12 or files_scanned >= max_files:
             partial = True
             continue
         try:
@@ -245,6 +247,8 @@ def find_duplicate_files(
                         break
                     try:
                         if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False) and entry.name in noise_dirs:
                             continue
                         ep = Path(entry.path)
                         if is_virtual_fs_path(ep):
