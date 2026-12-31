@@ -83,7 +83,10 @@ class PurifyWindow(Adw.ApplicationWindow):
             history=self._history,
             on_refresh_needed=self.start_system_scan,
         )
-        self._packages_page = PackagesPage()
+        self._packages_page = PackagesPage(
+            history=self._history,
+            on_refresh_needed=self.start_system_scan,
+        )
         self._cleaner_page = CleanerPage(
             on_scan=self.start_system_scan,
             history=self._history,

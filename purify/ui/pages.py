@@ -9,7 +9,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, GObject, Gtk
 
 from purify.cleaners.executor import (
     CleanupExecutionReport,
@@ -29,8 +29,10 @@ from purify.core.formatting import format_bytes, format_duration, format_timesta
 from purify.core.history import HistoryEntry, HistoryStore
 from purify.core.installer import get_install_paths, is_installed, uninstall_self
 from purify.core.inventory import InstalledApp, InventorySnapshot, PackageInfo
+from purify.core.leftovers import purge_apt_residual
 from purify.core.settings import PurifySettings
 from purify.core.system_metrics import SystemOverviewSnapshot
+from purify.core.updates import UpdateItem, apply_update
 from purify.widgets.donut_chart import StorageDonutChart
 from purify.widgets.empty_state import make_chip, make_empty_state, make_page_header
 
@@ -476,26 +478,45 @@ class ApplicationsPage(Gtk.Box):
         return False
 
 
-class PackagesPage(Gtk.ScrolledWindow):
-    """Technical APT package inventory with protection classifications."""
+class _PackageRowItem(GObject.Object):
+    """Lightweight GObject wrapper so Gio.ListStore can virtualize 2,600+ packages."""
 
-    def __init__(self) -> None:
+    def __init__(self, pkg: PackageInfo) -> None:
         super().__init__()
-        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.add_css_class("purify-scroll-clean")
+        self.pkg = pkg
 
+
+class PackagesPage(Gtk.Box):
+    """Virtualized technical APT package inventory with clickable details and actions."""
+
+    def __init__(
+        self,
+        *,
+        history: HistoryStore | None = None,
+        on_refresh_needed: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self._history = history
+        self._on_refresh_needed = on_refresh_needed
         self._packages: list[PackageInfo] = []
         self._query = ""
         self._filter = "All"
+        self._selected_pkg: PackageInfo | None = None
 
-        container = _page_container()
-        self.set_child(container)
+        # Left pane: header, search/filter, virtualized ListView
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        left.set_margin_top(28)
+        left.set_margin_bottom(16)
+        left.set_margin_start(32)
+        left.set_margin_end(24)
+        left.set_hexpand(True)
+        self.append(left)
 
         self._count_chip = make_chip("0 packages", "neutral")
-        container.append(
+        left.append(
             make_page_header(
                 "Packages",
-                "Technical inventory of installed APT packages, residual configs, and protection status.",
+                "All installed APT packages and residual configs. Click any package for details and actions.",
                 trailing=self._count_chip,
             )
         )
@@ -515,18 +536,114 @@ class PackagesPage(Gtk.ScrolledWindow):
         )
         dd.connect("notify::selected", self._on_filter)
         bar.append(dd)
-        container.append(bar)
+        left.append(bar)
 
-        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self._list_box.add_css_class("purify-list-box")
-        self._list_box.append(
+        self._store = Gio.ListStore.new(_PackageRowItem)
+        self._selection = Gtk.SingleSelection.new(self._store)
+        self._selection.set_autoselect(False)
+        self._selection.set_can_unselect(True)
+        self._selection.connect("selection-changed", self._on_selection_changed)
+
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self._on_row_setup)
+        factory.connect("bind", self._on_row_bind)
+
+        self._list_view = Gtk.ListView.new(self._selection, factory)
+        self._list_view.add_css_class("purify-list-box")
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.add_css_class("purify-scroll-clean")
+        scroll.set_child(self._list_view)
+        self._scroll = scroll
+        left.append(scroll)
+
+        self._empty_box = make_empty_state(
+            "application-x-addon-symbolic",
+            "No package inventory loaded",
+            "Run a system scan from Overview to inspect all APT packages safely.",
+        )
+        left.append(self._empty_box)
+        self._scroll.set_visible(False)
+
+        # Right pane: Details & Actions panel
+        self._details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self._details.set_size_request(330, -1)
+        self._details.add_css_class("purify-sidebar")
+        self._show_empty_details()
+        self.append(self._details)
+
+    def _show_empty_details(self) -> None:
+        _clear_box(self._details)
+        self._details.append(
             make_empty_state(
-                "application-x-addon-symbolic",
-                "No package inventory loaded",
-                "Run a system scan from Overview to inspect APT packages safely.",
+                "dialog-information-symbolic",
+                "Select a package",
+                "Click any package on the left to view version, size, protection status, and actions.",
             )
         )
-        container.append(self._list_box)
+
+    def _on_row_setup(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.add_css_class("purify-row")
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        col.set_hexpand(True)
+        name_lbl = Gtk.Label(xalign=0)
+        name_lbl.add_css_class("purify-mono")
+        name_lbl.set_ellipsize(3)
+        sum_lbl = Gtk.Label(xalign=0)
+        sum_lbl.add_css_class("purify-brand-tagline")
+        sum_lbl.set_ellipsize(3)
+        col.append(name_lbl)
+        col.append(sum_lbl)
+        row.append(col)
+
+        ver_lbl = Gtk.Label(xalign=1)
+        ver_lbl.add_css_class("purify-tabular")
+        ver_lbl.add_css_class("purify-muted")
+        ver_lbl.set_ellipsize(3)
+        ver_lbl.set_max_width_chars(18)
+        row.append(ver_lbl)
+
+        chip = make_chip("", "neutral")
+        row.append(chip)
+
+        row._widgets = (name_lbl, sum_lbl, ver_lbl, chip)  # type: ignore[attr-defined]
+        list_item.set_child(row)
+
+    def _on_row_bind(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        row = list_item.get_child()
+        if item is None or row is None:
+            return
+        pkg: PackageInfo = item.pkg
+        name_lbl, sum_lbl, ver_lbl, chip = row._widgets  # type: ignore[attr-defined]
+        name_lbl.set_label(f"{pkg.name} ({pkg.architecture})")
+        sum_lbl.set_label(pkg.summary or pkg.section or "—")
+        ver_lbl.set_label(pkg.version)
+
+        for v in ("ok", "info", "warn", "danger", "neutral"):
+            chip.remove_css_class(f"purify-chip-{v}")
+        if pkg.is_essential:
+            chip.set_label("Essential")
+            chip.add_css_class("purify-chip-danger")
+        elif pkg.is_protected:
+            chip.set_label("Protected")
+            chip.add_css_class("purify-chip-warn")
+        elif pkg.is_upgradable:
+            chip.set_label("Upgradable")
+            chip.add_css_class("purify-chip-info")
+        elif pkg.status == "residual-config":
+            chip.set_label("Residual")
+            chip.add_css_class("purify-chip-warn")
+        elif pkg.is_autoremove_candidate:
+            chip.set_label("Review")
+            chip.add_css_class("purify-chip-neutral")
+        else:
+            chip.set_label(format_bytes(pkg.installed_size_bytes))
+            chip.add_css_class("purify-chip-neutral")
 
     def set_inventory(self, inv: InventorySnapshot) -> None:
         self._packages = list(inv.packages)
@@ -557,56 +674,244 @@ class PackagesPage(Gtk.ScrolledWindow):
         return True
 
     def _render(self) -> None:
-        _clear_box(self._list_box)
         filtered = [p for p in self._packages if self._matches(p)]
-        self._count_chip.set_label(f"{len(filtered)} packages")
+        self._store.remove_all()
+        if filtered:
+            self._store.splice(0, 0, [_PackageRowItem(p) for p in filtered])
+            self._scroll.set_visible(True)
+            self._empty_box.set_visible(False)
+        else:
+            self._scroll.set_visible(False)
+            self._empty_box.set_visible(True)
+            self._show_empty_details()
+        self._count_chip.set_label(f"{len(filtered):,} packages")
 
-        if not filtered:
-            self._list_box.append(
-                make_empty_state(
-                    "system-search-symbolic",
-                    "No matching packages",
-                    "Adjust your search query or filter.",
-                )
-            )
+    def _on_selection_changed(self, _sel: Gtk.SingleSelection, _pos: int, _n: int) -> None:
+        item = self._selection.get_selected_item()
+        if item is None:
             return
+        self._selected_pkg = item.pkg
+        self._render_details(item.pkg)
 
-        for pkg in filtered[:200]:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            row.add_css_class("purify-row")
+    def _render_details(self, pkg: PackageInfo) -> None:
+        _clear_box(self._details)
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        wrap.set_margin_top(24)
+        wrap.set_margin_bottom(24)
+        wrap.set_margin_start(20)
+        wrap.set_margin_end(20)
 
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            col.set_hexpand(True)
-            name = Gtk.Label(label=f"{pkg.name}  ({pkg.architecture})", xalign=0)
-            name.add_css_class("purify-mono")
-            summary = Gtk.Label(label=pkg.summary or pkg.section or "—", xalign=0)
-            summary.add_css_class("purify-brand-tagline")
-            summary.set_ellipsize(3)
-            col.append(name)
-            col.append(summary)
-            row.append(col)
+        name_lbl = Gtk.Label(label=pkg.name, xalign=0)
+        name_lbl.add_css_class("purify-stat-value")
+        name_lbl.set_wrap(True)
+        name_lbl.set_selectable(True)
+        wrap.append(name_lbl)
 
-            ver = Gtk.Label(label=pkg.version, xalign=1)
-            ver.add_css_class("purify-tabular")
-            ver.add_css_class("purify-muted")
-            ver.set_ellipsize(3)
-            ver.set_max_width_chars(20)
-            row.append(ver)
+        chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        chips.append(make_chip(pkg.architecture, "neutral"))
+        chips.append(make_chip(pkg.status, "warn" if pkg.status == "residual-config" else "ok"))
+        if pkg.is_essential:
+            chips.append(make_chip("Essential", "danger"))
+        elif pkg.is_protected:
+            chips.append(make_chip("Protected", "warn"))
+        wrap.append(chips)
 
-            if pkg.is_essential:
-                row.append(make_chip("Essential", "danger"))
-            elif pkg.is_protected:
-                row.append(make_chip("Protected", "warn"))
-            elif pkg.is_upgradable:
-                row.append(make_chip("Upgradable", "info"))
-            elif pkg.status == "residual-config":
-                row.append(make_chip("Residual", "warn"))
-            elif pkg.is_autoremove_candidate:
-                row.append(make_chip("Review", "neutral"))
-            else:
-                row.append(make_chip(format_bytes(pkg.installed_size_bytes), "neutral"))
+        if pkg.summary:
+            s_lbl = Gtk.Label(label=pkg.summary, xalign=0)
+            s_lbl.add_css_class("purify-page-subtitle")
+            s_lbl.set_wrap(True)
+            wrap.append(s_lbl)
 
-            self._list_box.append(row)
+        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        info_card.add_css_class("purify-card")
+        fields = [
+            ("INSTALLED VERSION", pkg.version),
+            ("CANDIDATE VERSION", pkg.candidate_version or "—"),
+            ("INSTALLED SIZE", format_bytes(pkg.installed_size_bytes)),
+            ("SECTION", pkg.section or "—"),
+            ("PRIORITY", pkg.priority or "—"),
+            ("INSTALL TYPE", "Automatic dependency" if pkg.is_auto_installed else "Manually marked"),
+        ]
+        if pkg.protection_reason:
+            fields.append(("PROTECTION REASON", pkg.protection_reason))
+        for k, v in fields:
+            kl = Gtk.Label(label=k, xalign=0)
+            kl.add_css_class("purify-nav-section-label")
+            kl.set_margin_start(0)
+            kl.set_margin_top(2)
+            vl = Gtk.Label(label=v, xalign=0)
+            vl.add_css_class("purify-mono")
+            vl.set_wrap(True)
+            vl.set_selectable(True)
+            info_card.append(kl)
+            info_card.append(vl)
+        wrap.append(info_card)
+
+        # Actions
+        if pkg.is_upgradable and pkg.status == "installed":
+            upd_btn = Gtk.Button(label=f"Update to {pkg.candidate_version}")
+            upd_btn.add_css_class("purify-btn-primary")
+            upd_btn.connect("clicked", lambda _b, p=pkg: self._confirm_update(p))
+            wrap.append(upd_btn)
+
+        if pkg.status == "residual-config":
+            purge_btn = Gtk.Button(label="Purge residual config…")
+            purge_btn.add_css_class("purify-btn-danger")
+            purge_btn.connect("clicked", lambda _b, p=pkg: self._confirm_purge(p))
+            wrap.append(purge_btn)
+        elif pkg.is_protected or pkg.is_essential:
+            note = Gtk.Label(
+                label=f"Protected: {pkg.protection_reason or 'Core system package.'} Removal is blocked.",
+                xalign=0,
+            )
+            note.add_css_class("purify-brand-tagline")
+            note.set_wrap(True)
+            wrap.append(note)
+        else:
+            rm_btn = Gtk.Button(label="Remove package…")
+            rm_btn.add_css_class("purify-btn-danger")
+            rm_btn.connect("clicked", lambda _b, p=pkg: self._start_remove_preview(p))
+            wrap.append(rm_btn)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_child(wrap)
+        self._details.append(scroll)
+
+    def _pkg_id(self, pkg: PackageInfo) -> str:
+        return f"{pkg.name}:{pkg.architecture}" if pkg.architecture and pkg.architecture != "all" else pkg.name
+
+    def _confirm_update(self, pkg: PackageInfo) -> None:
+        item = UpdateItem(
+            item_id=pkg.name,
+            name=pkg.name,
+            source="APT",
+            installed_version=pkg.version,
+            available_version=pkg.candidate_version or "Newer",
+            requires_auth=True,
+            summary=pkg.summary,
+        )
+        dlg = Adw.AlertDialog.new(
+            f"Update {pkg.name}?",
+            f"Version: {pkg.version} → {pkg.candidate_version}\n\nAdministrator authentication (pkexec) will be requested.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("update", "Update")
+        dlg.set_response_appearance("update", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "update":
+                return
+            threading.Thread(target=self._update_worker, args=(item,), daemon=True).start()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+
+    def _update_worker(self, item: UpdateItem) -> None:
+        ok, cancelled, msg = apply_update(item)
+        if self._history is not None:
+            self._history.record(
+                operation_type="update-package",
+                target=item.name,
+                result="success" if ok else ("cancelled" if cancelled else "failed"),
+                error_summary="" if ok else msg,
+            )
+        GLib.idle_add(self._on_action_done, "Update complete" if ok else ("Cancelled" if cancelled else "Update failed"), msg, ok)
+
+    def _confirm_purge(self, pkg: PackageInfo) -> None:
+        dlg = Adw.AlertDialog.new(
+            f"Purge residual config for {pkg.name}?",
+            f"Command: pkexec dpkg --purge {pkg.name}\n\nOnly leftover config files for this removed package will be deleted.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("purge", "Purge")
+        dlg.set_response_appearance("purge", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "purge":
+                return
+            threading.Thread(target=self._purge_worker, args=(pkg.name,), daemon=True).start()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+
+    def _purge_worker(self, pkg_name: str) -> None:
+        ok, cancelled, msg = purge_apt_residual(pkg_name)
+        if self._history is not None:
+            self._history.record(
+                operation_type="purge-residual",
+                target=pkg_name,
+                result="success" if ok else ("cancelled" if cancelled else "failed"),
+                error_summary="" if ok else msg,
+            )
+        GLib.idle_add(self._on_action_done, "Purged" if ok else ("Cancelled" if cancelled else "Purge failed"), msg, ok)
+
+    def _start_remove_preview(self, pkg: PackageInfo) -> None:
+        app = InstalledApp(
+            app_id=pkg.name,
+            name=pkg.name,
+            source="APT",
+            package_name=self._pkg_id(pkg),
+            description=pkg.summary,
+        )
+        threading.Thread(target=self._remove_preview_worker, args=(app,), daemon=True).start()
+
+    def _remove_preview_worker(self, app: InstalledApp) -> None:
+        plan = preview_app_removal(app)
+        GLib.idle_add(self._show_remove_dialog, plan)
+
+    def _show_remove_dialog(self, plan: RemovalPlan) -> bool:
+        if plan.blocked:
+            dlg = Adw.AlertDialog.new(f"Cannot remove {plan.app.name}", plan.block_reason)
+            dlg.add_response("ok", "Close")
+            dlg.present(self.get_root())
+            return False
+        affected = ", ".join(plan.affected_packages[:12])
+        if len(plan.affected_packages) > 12:
+            affected += f" (+{len(plan.affected_packages) - 12} more)"
+        dlg = Adw.AlertDialog.new(
+            f"Remove {plan.package_id}?",
+            f"Command: {plan.command_preview}\nAffected packages: {affected}\n\n"
+            "Administrator authentication (pkexec) will be requested.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("remove", "Remove")
+        dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "remove":
+                return
+            threading.Thread(target=self._remove_worker, args=(plan,), daemon=True).start()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+        return False
+
+    def _remove_worker(self, plan: RemovalPlan) -> None:
+        res = execute_app_removal(plan)
+        if self._history is not None:
+            self._history.record(
+                operation_type="remove-package",
+                target=plan.package_id,
+                result="success" if res.success else ("cancelled" if res.cancelled else "failed"),
+                error_summary="" if res.success else res.message,
+            )
+        GLib.idle_add(self._on_action_done, "Removed" if res.success else ("Cancelled" if res.cancelled else "Remove failed"), res.message, res.success)
+
+    def _on_action_done(self, title: str, msg: str, ok: bool) -> bool:
+        dlg = Adw.AlertDialog.new(title, msg)
+        dlg.add_response("ok", "OK")
+        dlg.present(self.get_root())
+        if ok:
+            self._selected_pkg = None
+            self._show_empty_details()
+            if self._on_refresh_needed is not None:
+                self._on_refresh_needed()
+        return False
 
 
 class CleanerPage(Gtk.Box):
