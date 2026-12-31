@@ -91,6 +91,20 @@ def find_app_caches(app: InstalledApp, *, home: Path | None = None) -> list[AppC
     return found
 
 
+def parse_dpkg_search_line(line: str) -> str:
+    """Parse a `dpkg -S` output line while preserving multi-arch suffixes (e.g. xterm:i386)."""
+    first = line.strip()
+    if ": " not in first:
+        return ""
+    pkg_part = first.split(": ", 1)[0].strip()
+    # In rare diversion lines there may be comma-separated packages; take the first valid one.
+    for candidate in pkg_part.split(","):
+        pkg = candidate.strip()
+        if is_valid_package_name(pkg):
+            return pkg
+    return ""
+
+
 def resolve_apt_package_for_desktop(desktop_path: str) -> str:
     """Resolve owning APT package name from a .desktop path using `dpkg -S`."""
     if not desktop_path or not desktop_path.startswith("/"):
@@ -108,10 +122,8 @@ def resolve_apt_package_for_desktop(desktop_path: str) -> str:
         )
         if proc.returncode != 0:
             return ""
-        first_line = proc.stdout.splitlines()[0].strip() if proc.stdout.splitlines() else ""
-        if ":" in first_line:
-            pkg = first_line.split(":", 1)[0].strip()
-            return pkg if is_valid_package_name(pkg) else ""
+        lines = proc.stdout.splitlines()
+        return parse_dpkg_search_line(lines[0]) if lines else ""
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
@@ -272,8 +284,78 @@ def preview_app_removal(app: InstalledApp) -> RemovalPlan:
     )
 
 
+def _is_apt_pkg_still_installed(pkg_name: str) -> bool:
+    dpkg_query = shutil.which("dpkg-query")
+    if not dpkg_query:
+        return False
+    try:
+        proc = subprocess.run(
+            [dpkg_query, "-W", "-f=${Status}", pkg_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0 and "install ok installed" in proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_snap_still_installed(snap_name: str) -> bool:
+    snap_bin = shutil.which("snap")
+    if not snap_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [snap_bin, "list", snap_name],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_flatpak_still_installed(app_id: str) -> bool:
+    fp_bin = shutil.which("flatpak")
+    if not fp_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [fp_bin, "info", app_id],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def verify_removal_output(plan: RemovalPlan, stdout: str, stderr: str) -> tuple[bool, str]:
+    """Never blindly trust exit code 0: verify the package was genuinely removed."""
+    combined = (stdout or "") + "\n" + (stderr or "")
+    if "not installed, so not removed" in combined.lower():
+        return False, f"Package '{plan.package_id}' was not matched/installed, so nothing was removed."
+
+    if plan.app.source == "APT":
+        if _is_apt_pkg_still_installed(plan.package_id):
+            return False, f"APT package '{plan.package_id}' is still installed after removal."
+    elif plan.app.source == "Snap":
+        if _is_snap_still_installed(plan.package_id):
+            return False, f"Snap '{plan.package_id}' is still installed after removal."
+    elif plan.app.source == "Flatpak":
+        if _is_flatpak_still_installed(plan.package_id):
+            return False, f"Flatpak '{plan.package_id}' is still installed after removal."
+
+    return True, f"Verified removed: {plan.app.name} ({plan.package_id})."
+
+
 def execute_app_removal(plan: RemovalPlan) -> RemovalResult:
-    """Execute a previously validated, non-blocked RemovalPlan."""
+    """Execute a previously validated, non-blocked RemovalPlan and verify the outcome."""
     if plan.blocked or not plan.supported or not plan.command:
         return RemovalResult(success=False, message=plan.block_reason or "Operation blocked.")
     try:
@@ -292,7 +374,9 @@ def execute_app_removal(plan: RemovalPlan) -> RemovalResult:
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or f"Command exited with {proc.returncode}").strip()
         return RemovalResult(success=False, message=msg[:300])
-    return RemovalResult(success=True, message=f"Removed {plan.app.name}.")
+
+    verified_ok, verify_msg = verify_removal_output(plan, proc.stdout, proc.stderr)
+    return RemovalResult(success=verified_ok, message=verify_msg)
 
 
 def open_in_file_manager(path: str | Path) -> bool:

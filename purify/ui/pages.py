@@ -467,8 +467,12 @@ class ApplicationsPage(Gtk.Box):
         dlg = Adw.AlertDialog.new(title, result.message)
         dlg.add_response("ok", "OK")
         dlg.present(self.get_root())
-        if result.success and self._on_refresh_needed is not None:
-            self._on_refresh_needed()
+        if result.success:
+            self._selected_app = None
+            self._selected_caches = []
+            self._show_empty_details()
+            if self._on_refresh_needed is not None:
+                self._on_refresh_needed()
         return False
 
 

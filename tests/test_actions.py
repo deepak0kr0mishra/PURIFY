@@ -11,7 +11,9 @@ from purify.cleaners.scanner import CleanupCandidate
 from purify.core.app_actions import (
     execute_app_removal,
     find_app_caches,
+    parse_dpkg_search_line,
     preview_app_removal,
+    verify_removal_output,
 )
 from purify.core.inventory import InstalledApp
 
@@ -193,6 +195,27 @@ class AppActionsTests(unittest.TestCase):
         plan = preview_app_removal(manual)
         self.assertFalse(plan.supported)
         self.assertTrue(plan.blocked)
+
+    def test_parse_dpkg_search_line_preserves_multiarch(self) -> None:
+        self.assertEqual(
+            parse_dpkg_search_line("xterm:i386: /usr/share/applications/debian-xterm.desktop"),
+            "xterm:i386",
+        )
+        self.assertEqual(
+            parse_dpkg_search_line("firefox: /usr/share/applications/firefox.desktop"),
+            "firefox",
+        )
+        self.assertEqual(
+            parse_dpkg_search_line("libfoo:amd64, libfoo:i386: /usr/share/doc/libfoo"),
+            "libfoo:amd64",
+        )
+
+    def test_verify_removal_output_catches_noop_apt_exit_zero(self) -> None:
+        app = InstalledApp(app_id="debian-xterm", name="XTerm", source="APT", package_name="xterm")
+        plan = preview_app_removal(app)
+        ok, msg = verify_removal_output(plan, "Package 'xterm' is not installed, so not removed\n", "")
+        self.assertFalse(ok)
+        self.assertIn("nothing was removed", msg.lower())
 
 
 if __name__ == "__main__":
