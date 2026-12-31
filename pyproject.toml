@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "purify"
+version = "0.1.0"
+description = "PURIFY — Native Ubuntu system cleaner and application manager"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "PURIFY Contributors" }]
+
+[project.scripts]
+purify = "purify.main:main"
+
+[tool.setuptools.packages.find]
+include = ["purify*"]
+
+[tool.setuptools.package-data]
+purify = ["resources/*.css", "resources/icons/*"]

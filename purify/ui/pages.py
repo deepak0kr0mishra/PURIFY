@@ -1,0 +1,1139 @@
+"""All secondary native pages for PURIFY (Applications, Packages, Cleaner, Storage, etc.)."""
+
+from __future__ import annotations
+
+import threading
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk
+
+from purify.cleaners.executor import (
+    CleanupExecutionReport,
+    clear_user_cache_dir,
+    execute_cleanup,
+)
+from purify.cleaners.scanner import CleanerScanResult, CleanupCandidate
+from purify.core.app_actions import (
+    AppCacheInfo,
+    RemovalPlan,
+    execute_app_removal,
+    find_app_caches,
+    open_in_file_manager,
+    preview_app_removal,
+)
+from purify.core.formatting import format_bytes, format_duration, format_timestamp
+from purify.core.history import HistoryEntry, HistoryStore
+from purify.core.installer import get_install_paths, is_installed, uninstall_self
+from purify.core.inventory import InstalledApp, InventorySnapshot, PackageInfo
+from purify.core.settings import PurifySettings
+from purify.core.system_metrics import SystemOverviewSnapshot
+from purify.widgets.donut_chart import StorageDonutChart
+from purify.widgets.empty_state import make_chip, make_empty_state, make_page_header
+
+
+def _wrap_scroll(child: Gtk.Widget) -> Gtk.ScrolledWindow:
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    sw.add_css_class("purify-scroll-clean")
+    sw.set_child(child)
+    return sw
+
+
+def _page_container() -> Gtk.Box:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    box.set_margin_top(28)
+    box.set_margin_bottom(32)
+    box.set_margin_start(32)
+    box.set_margin_end(32)
+    return box
+
+
+def _clear_box(box: Gtk.Box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+class ApplicationsPage(Gtk.Box):
+    """Searchable inventory of installed apps with clickable details, cache clear, and uninstall."""
+
+    def __init__(
+        self,
+        *,
+        history: HistoryStore | None = None,
+        on_refresh_needed: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self._history = history
+        self._on_refresh_needed = on_refresh_needed
+        self._apps: list[InstalledApp] = []
+        self._query = ""
+        self._source_filter = "All"
+        self._selected_app: InstalledApp | None = None
+        self._selected_caches: list[AppCacheInfo] = []
+
+        # Left pane: header, search, clickable list
+        left_scroll = Gtk.ScrolledWindow()
+        left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        left_scroll.set_hexpand(True)
+        left_scroll.add_css_class("purify-scroll-clean")
+
+        container = _page_container()
+        left_scroll.set_child(container)
+        self.append(left_scroll)
+
+        self._count_chip = make_chip("0 apps", "neutral")
+        container.append(
+            make_page_header(
+                "Applications",
+                "Click any application to inspect details, clear its cache, or uninstall it safely.",
+                trailing=self._count_chip,
+            )
+        )
+
+        # Toolbar: search + source filter
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Search applications by name or description…")
+        search.add_css_class("purify-search")
+        search.set_hexpand(True)
+        search.connect("search-changed", self._on_search)
+        bar.append(search)
+
+        sources = Gtk.StringList.new(["All", "APT", "Snap", "Flatpak", "AppImage", "Manual"])
+        dd = Gtk.DropDown(model=sources)
+        dd.connect("notify::selected", self._on_filter)
+        bar.append(dd)
+        container.append(bar)
+
+        self._listbox = Gtk.ListBox()
+        self._listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._listbox.add_css_class("purify-list-box")
+        self._listbox.connect("row-selected", self._on_row_selected)
+        container.append(self._listbox)
+
+        self._empty_box = make_empty_state(
+            "view-app-grid-symbolic",
+            "No scan data yet",
+            "Run a system scan from Overview to discover installed applications.",
+        )
+        container.append(self._empty_box)
+
+        # Right pane: App details panel
+        self._details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self._details.set_size_request(330, -1)
+        self._details.add_css_class("purify-sidebar")
+        self._details.set_margin_top(0)
+        self._details.set_margin_bottom(0)
+        self._show_empty_details()
+        self.append(self._details)
+
+    def _show_empty_details(self) -> None:
+        _clear_box(self._details)
+        self._details.append(
+            make_empty_state(
+                "dialog-information-symbolic",
+                "Select an app",
+                "Click any application on the left to inspect its source, cache usage, and actions.",
+            )
+        )
+
+    def set_inventory(self, inv: InventorySnapshot) -> None:
+        self._apps = list(inv.apps)
+        self._render()
+
+    def _on_search(self, entry: Gtk.SearchEntry) -> None:
+        self._query = entry.get_text().strip().lower()
+        self._render()
+
+    def _on_filter(self, dd: Gtk.DropDown, _pspec) -> None:
+        item = dd.get_selected_item()
+        self._source_filter = item.get_string() if item else "All"
+        self._render()
+
+    def _clear_listbox(self) -> None:
+        row = self._listbox.get_first_child()
+        while row is not None:
+            nxt = row.get_next_sibling()
+            self._listbox.remove(row)
+            row = nxt
+
+    def _render(self) -> None:
+        self._clear_listbox()
+        filtered = [
+            a
+            for a in self._apps
+            if (self._source_filter == "All" or a.source == self._source_filter)
+            and (
+                not self._query
+                or self._query in a.name.lower()
+                or self._query in a.description.lower()
+                or self._query in a.app_id.lower()
+            )
+        ]
+        self._count_chip.set_label(f"{len(filtered)} apps")
+
+        if not filtered:
+            self._listbox.set_visible(False)
+            self._empty_box.set_visible(True)
+            self._show_empty_details()
+            return
+
+        self._empty_box.set_visible(False)
+        self._listbox.set_visible(True)
+
+        for app in filtered[:250]:
+            lb_row = Gtk.ListBoxRow()
+            lb_row._purify_app = app  # type: ignore[attr-defined]
+            lb_row.add_css_class("purify-row")
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            icon = Gtk.Image.new_from_icon_name(app.icon_name)
+            icon.set_pixel_size(28)
+            row.append(icon)
+
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text_col.set_hexpand(True)
+            name = Gtk.Label(label=app.name, xalign=0)
+            sub_text = app.description or app.install_path
+            sub = Gtk.Label(label=sub_text, xalign=0)
+            sub.add_css_class("purify-brand-tagline")
+            sub.set_ellipsize(3)
+            text_col.append(name)
+            text_col.append(sub)
+            row.append(text_col)
+
+            variant = {"APT": "info", "Snap": "warn", "Flatpak": "ok"}.get(app.source, "neutral")
+            row.append(make_chip(app.source, variant))
+
+            chevron = Gtk.Image.new_from_icon_name("go-next-symbolic")
+            chevron.set_pixel_size(14)
+            chevron.add_css_class("purify-muted")
+            row.append(chevron)
+
+            lb_row.set_child(row)
+            self._listbox.append(lb_row)
+
+    def _on_row_selected(self, _lb: Gtk.ListBox, lb_row: Gtk.ListBoxRow | None) -> None:
+        if lb_row is None:
+            return
+        app = getattr(lb_row, "_purify_app", None)
+        if app is None:
+            return
+        self._selected_app = app
+        self._selected_caches = []
+        self._render_details(app, caches=None)
+        threading.Thread(target=self._load_app_caches_worker, args=(app,), daemon=True).start()
+
+    def _load_app_caches_worker(self, app: InstalledApp) -> None:
+        caches = find_app_caches(app)
+        GLib.idle_add(self._on_app_caches_loaded, app, caches)
+
+    def _on_app_caches_loaded(self, app: InstalledApp, caches: list[AppCacheInfo]) -> bool:
+        if self._selected_app is not None and self._selected_app.app_id == app.app_id:
+            self._selected_caches = caches
+            self._render_details(app, caches=caches)
+        return False
+
+    def _render_details(self, app: InstalledApp, *, caches: list[AppCacheInfo] | None) -> None:
+        _clear_box(self._details)
+
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        wrap.set_margin_top(24)
+        wrap.set_margin_bottom(24)
+        wrap.set_margin_start(20)
+        wrap.set_margin_end(20)
+
+        # Header
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        icon = Gtk.Image.new_from_icon_name(app.icon_name)
+        icon.set_pixel_size(48)
+        top.append(icon)
+
+        title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title_col.set_hexpand(True)
+        name_lbl = Gtk.Label(label=app.name, xalign=0)
+        name_lbl.add_css_class("purify-stat-value")
+        name_lbl.set_wrap(True)
+        variant = {"APT": "info", "Snap": "warn", "Flatpak": "ok"}.get(app.source, "neutral")
+        chip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        chip_row.append(make_chip(app.source, variant))
+        if app.is_system:
+            chip_row.append(make_chip("System", "neutral"))
+        title_col.append(name_lbl)
+        title_col.append(chip_row)
+        top.append(title_col)
+        wrap.append(top)
+
+        if app.description:
+            desc = Gtk.Label(label=app.description, xalign=0)
+            desc.add_css_class("purify-page-subtitle")
+            desc.set_wrap(True)
+            wrap.append(desc)
+
+        # Technical info card
+        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        info_card.add_css_class("purify-card")
+        for label, val in (
+            ("APP ID", app.app_id),
+            ("SOURCE", app.source),
+            ("LOCATION", app.install_path or "Unknown"),
+        ):
+            lbl = Gtk.Label(label=label, xalign=0)
+            lbl.add_css_class("purify-nav-section-label")
+            lbl.set_margin_start(0)
+            lbl.set_margin_top(2)
+            v = Gtk.Label(label=val, xalign=0)
+            v.add_css_class("purify-mono")
+            v.set_wrap(True)
+            v.set_selectable(True)
+            info_card.append(lbl)
+            info_card.append(v)
+        wrap.append(info_card)
+
+        # Cache card
+        cache_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cache_card.add_css_class("purify-card")
+        c_title = Gtk.Label(label="DETECTED CACHE", xalign=0)
+        c_title.add_css_class("purify-nav-section-label")
+        c_title.set_margin_start(0)
+        c_title.set_margin_top(0)
+        cache_card.append(c_title)
+
+        total_cache = sum(c.size_bytes for c in caches) if caches else 0
+        if caches is None:
+            cache_lbl = Gtk.Label(label="Scanning user cache folders…", xalign=0)
+            cache_lbl.add_css_class("purify-brand-tagline")
+            cache_card.append(cache_lbl)
+        elif not caches:
+            cache_lbl = Gtk.Label(label="No matching user cache folder found.", xalign=0)
+            cache_lbl.add_css_class("purify-brand-tagline")
+            cache_card.append(cache_lbl)
+        else:
+            sz_lbl = Gtk.Label(label=format_bytes(total_cache), xalign=0)
+            sz_lbl.add_css_class("purify-stat-value")
+            sz_lbl.add_css_class("purify-accent")
+            cache_card.append(sz_lbl)
+            for c in caches:
+                p_lbl = Gtk.Label(label=f"{c.path} ({format_bytes(c.size_bytes)})", xalign=0)
+                p_lbl.add_css_class("purify-mono")
+                p_lbl.add_css_class("purify-muted")
+                p_lbl.set_wrap(True)
+                cache_card.append(p_lbl)
+
+        clear_btn = Gtk.Button(
+            label=f"Clear cache ({format_bytes(total_cache)})" if total_cache > 0 else "Clear cache"
+        )
+        clear_btn.add_css_class("purify-btn-secondary")
+        clear_btn.set_sensitive(bool(caches))
+        clear_btn.connect("clicked", lambda _b: self._confirm_clear_cache(app, list(caches or [])))
+        cache_card.append(clear_btn)
+        wrap.append(cache_card)
+
+        # Actions
+        open_btn = Gtk.Button(label="Open location")
+        open_btn.add_css_class("purify-btn-secondary")
+        open_btn.set_sensitive(bool(app.install_path))
+        open_btn.connect("clicked", lambda _b: open_in_file_manager(app.install_path))
+        wrap.append(open_btn)
+
+        uninstall_btn = Gtk.Button(label="Uninstall app…")
+        uninstall_btn.add_css_class("purify-btn-danger")
+        uninstall_btn.connect("clicked", lambda _b: self._start_uninstall_preview(app))
+        wrap.append(uninstall_btn)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_child(wrap)
+        self._details.append(scroll)
+
+    def _confirm_clear_cache(self, app: InstalledApp, caches: list[AppCacheInfo]) -> None:
+        total = sum(c.size_bytes for c in caches)
+        paths_text = "\n".join(f"• {c.path} ({format_bytes(c.size_bytes)})" for c in caches)
+        dlg = Adw.AlertDialog.new(
+            f"Clear cache for {app.name}?",
+            f"Estimated reclaimable: {format_bytes(total)}\n\n"
+            f"The following cache directories will be emptied (app settings and logins stay untouched):\n{paths_text}",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("clear", "Clear cache")
+        dlg.set_response_appearance("clear", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "clear":
+                return
+            threading.Thread(
+                target=self._clear_cache_worker, args=(app, caches), daemon=True
+            ).start()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+
+    def _clear_cache_worker(self, app: InstalledApp, caches: list[AppCacheInfo]) -> None:
+        total_reclaimed = 0
+        errors: list[str] = []
+        for c in caches:
+            _b, rec, err = clear_user_cache_dir(c.path)
+            total_reclaimed += rec
+            if err:
+                errors.append(err)
+        if self._history is not None:
+            self._history.record(
+                operation_type="clean-app-cache",
+                target=app.name,
+                result="failed" if errors else "success",
+                estimated_bytes=sum(c.size_bytes for c in caches),
+                actual_bytes=total_reclaimed,
+                error_summary="; ".join(errors[:2]),
+            )
+        GLib.idle_add(self._on_clear_cache_done, app, total_reclaimed, errors)
+
+    def _on_clear_cache_done(self, app: InstalledApp, reclaimed: int, errors: list[str]) -> bool:
+        msg = f"Reclaimed {format_bytes(reclaimed)} from {app.name} cache."
+        if errors:
+            msg += f"\n\nSome items could not be removed:\n" + "\n".join(errors[:3])
+        res_dlg = Adw.AlertDialog.new("Cache cleared" if not errors else "Completed with warnings", msg)
+        res_dlg.add_response("ok", "OK")
+        res_dlg.present(self.get_root())
+        self._load_app_caches_worker(app)
+        if self._on_refresh_needed is not None:
+            self._on_refresh_needed()
+        return False
+
+    def _start_uninstall_preview(self, app: InstalledApp) -> None:
+        threading.Thread(target=self._preview_worker, args=(app,), daemon=True).start()
+
+    def _preview_worker(self, app: InstalledApp) -> None:
+        plan = preview_app_removal(app)
+        GLib.idle_add(self._show_uninstall_dialog, plan)
+
+    def _show_uninstall_dialog(self, plan: RemovalPlan) -> bool:
+        if plan.blocked:
+            dlg = Adw.AlertDialog.new(
+                f"Cannot uninstall {plan.app.name}",
+                plan.block_reason or "This application is protected or unsupported.",
+            )
+            dlg.add_response("ok", "Close")
+            dlg.present(self.get_root())
+            return False
+
+        affected = ", ".join(plan.affected_packages[:12])
+        if len(plan.affected_packages) > 12:
+            affected += f" (+{len(plan.affected_packages) - 12} more)"
+        auth_note = "Administrator authentication (pkexec) will be requested." if plan.requires_auth else "No administrator password required."
+        dlg = Adw.AlertDialog.new(
+            f"Uninstall {plan.app.name}?",
+            f"Source: {plan.app.source}\n"
+            f"Package: {plan.package_id}\n"
+            f"Command: {plan.command_preview}\n"
+            f"Affected packages: {affected}\n\n"
+            f"{auth_note}",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("uninstall", "Uninstall")
+        dlg.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "uninstall":
+                return
+            threading.Thread(target=self._uninstall_worker, args=(plan,), daemon=True).start()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+        return False
+
+    def _uninstall_worker(self, plan: RemovalPlan) -> None:
+        result = execute_app_removal(plan)
+        if self._history is not None:
+            self._history.record(
+                operation_type="uninstall-app",
+                target=f"{plan.app.name} ({plan.package_id})",
+                result="success" if result.success else ("cancelled" if result.cancelled else "failed"),
+                error_summary="" if result.success else result.message,
+            )
+        GLib.idle_add(self._on_uninstall_done, plan, result)
+
+    def _on_uninstall_done(self, plan: RemovalPlan, result) -> bool:
+        title = "Application uninstalled" if result.success else ("Cancelled" if result.cancelled else "Uninstall failed")
+        dlg = Adw.AlertDialog.new(title, result.message)
+        dlg.add_response("ok", "OK")
+        dlg.present(self.get_root())
+        if result.success and self._on_refresh_needed is not None:
+            self._on_refresh_needed()
+        return False
+
+
+class PackagesPage(Gtk.ScrolledWindow):
+    """Technical APT package inventory with protection classifications."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add_css_class("purify-scroll-clean")
+
+        self._packages: list[PackageInfo] = []
+        self._query = ""
+        self._filter = "All"
+
+        container = _page_container()
+        self.set_child(container)
+
+        self._count_chip = make_chip("0 packages", "neutral")
+        container.append(
+            make_page_header(
+                "Packages",
+                "Technical inventory of installed APT packages, residual configs, and protection status.",
+                trailing=self._count_chip,
+            )
+        )
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Filter packages by name or summary…")
+        search.add_css_class("purify-search")
+        search.set_hexpand(True)
+        search.connect("search-changed", self._on_search)
+        bar.append(search)
+
+        dd = Gtk.DropDown(
+            model=Gtk.StringList.new(
+                ["All", "Protected", "Essential", "Upgradable", "Dependency candidates", "Residual config"]
+            )
+        )
+        dd.connect("notify::selected", self._on_filter)
+        bar.append(dd)
+        container.append(bar)
+
+        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._list_box.add_css_class("purify-list-box")
+        self._list_box.append(
+            make_empty_state(
+                "application-x-addon-symbolic",
+                "No package inventory loaded",
+                "Run a system scan from Overview to inspect APT packages safely.",
+            )
+        )
+        container.append(self._list_box)
+
+    def set_inventory(self, inv: InventorySnapshot) -> None:
+        self._packages = list(inv.packages)
+        self._render()
+
+    def _on_search(self, entry: Gtk.SearchEntry) -> None:
+        self._query = entry.get_text().strip().lower()
+        self._render()
+
+    def _on_filter(self, dd: Gtk.DropDown, _pspec) -> None:
+        item = dd.get_selected_item()
+        self._filter = item.get_string() if item else "All"
+        self._render()
+
+    def _matches(self, pkg: PackageInfo) -> bool:
+        if self._query and self._query not in pkg.name.lower() and self._query not in pkg.summary.lower():
+            return False
+        if self._filter == "Protected":
+            return pkg.is_protected
+        if self._filter == "Essential":
+            return pkg.is_essential
+        if self._filter == "Upgradable":
+            return pkg.is_upgradable
+        if self._filter == "Dependency candidates":
+            return pkg.is_autoremove_candidate
+        if self._filter == "Residual config":
+            return pkg.status == "residual-config"
+        return True
+
+    def _render(self) -> None:
+        _clear_box(self._list_box)
+        filtered = [p for p in self._packages if self._matches(p)]
+        self._count_chip.set_label(f"{len(filtered)} packages")
+
+        if not filtered:
+            self._list_box.append(
+                make_empty_state(
+                    "system-search-symbolic",
+                    "No matching packages",
+                    "Adjust your search query or filter.",
+                )
+            )
+            return
+
+        for pkg in filtered[:200]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.add_css_class("purify-row")
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_hexpand(True)
+            name = Gtk.Label(label=f"{pkg.name}  ({pkg.architecture})", xalign=0)
+            name.add_css_class("purify-mono")
+            summary = Gtk.Label(label=pkg.summary or pkg.section or "—", xalign=0)
+            summary.add_css_class("purify-brand-tagline")
+            summary.set_ellipsize(3)
+            col.append(name)
+            col.append(summary)
+            row.append(col)
+
+            ver = Gtk.Label(label=pkg.version, xalign=1)
+            ver.add_css_class("purify-tabular")
+            ver.add_css_class("purify-muted")
+            ver.set_ellipsize(3)
+            ver.set_max_width_chars(20)
+            row.append(ver)
+
+            if pkg.is_essential:
+                row.append(make_chip("Essential", "danger"))
+            elif pkg.is_protected:
+                row.append(make_chip("Protected", "warn"))
+            elif pkg.is_upgradable:
+                row.append(make_chip("Upgradable", "info"))
+            elif pkg.status == "residual-config":
+                row.append(make_chip("Residual", "warn"))
+            elif pkg.is_autoremove_candidate:
+                row.append(make_chip("Review", "neutral"))
+            else:
+                row.append(make_chip(format_bytes(pkg.installed_size_bytes), "neutral"))
+
+            self._list_box.append(row)
+
+
+class CleanerPage(Gtk.Box):
+    """Interactive cleaner page with selection bar, preview dialog, and safe async execution."""
+
+    def __init__(
+        self,
+        *,
+        on_scan: Callable[[], None],
+        history: HistoryStore | None = None,
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._on_scan = on_scan
+        self._history = history
+        self._candidates: list[CleanupCandidate] = []
+        self._checks: dict[str, Gtk.CheckButton] = {}
+        self._cleaning = False
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.add_css_class("purify-scroll-clean")
+
+        container = _page_container()
+        scroll.set_child(container)
+        self.append(scroll)
+
+        self._total_chip = make_chip("Not scanned", "neutral")
+        scan_btn = Gtk.Button(label="Rescan")
+        scan_btn.add_css_class("purify-btn-secondary")
+        scan_btn.connect("clicked", lambda _b: self._on_scan())
+        hdr_trailing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr_trailing.append(self._total_chip)
+        hdr_trailing.append(scan_btn)
+
+        container.append(
+            make_page_header(
+                "Cleaner",
+                "Select caches to clean. Every action shows a preview and requires confirmation before deleting anything.",
+                trailing=hdr_trailing,
+            )
+        )
+
+        # Quick selection toolbar
+        sel_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sel_safe = Gtk.Button(label="Select low-risk")
+        sel_safe.add_css_class("purify-btn-secondary")
+        sel_safe.connect("clicked", lambda _b: self._select_low_risk())
+        sel_none = Gtk.Button(label="Clear selection")
+        sel_none.add_css_class("purify-btn-secondary")
+        sel_none.connect("clicked", lambda _b: self._clear_selection())
+        sel_bar.append(sel_safe)
+        sel_bar.append(sel_none)
+        container.append(sel_bar)
+
+        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._list_box.add_css_class("purify-list-box")
+        self._list_box.append(
+            make_empty_state(
+                "edit-clear-all-symbolic",
+                "No cleanup scan run yet",
+                "Click “Rescan” to inspect APT archives, thumbnails, developer caches, and browser caches.",
+                action_label="Scan caches",
+                on_action=self._on_scan,
+            )
+        )
+        container.append(self._list_box)
+
+        # Sticky bottom action bar
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.add_css_class("purify-footer-bar")
+
+        self._selection_lbl = Gtk.Label(label="0 items selected · 0 B estimated", xalign=0)
+        self._selection_lbl.add_css_class("purify-tabular")
+        self._selection_lbl.set_hexpand(True)
+        footer.append(self._selection_lbl)
+
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_visible(False)
+        footer.append(self._spinner)
+
+        self._preview_btn = Gtk.Button(label="Preview")
+        self._preview_btn.add_css_class("purify-btn-secondary")
+        self._preview_btn.set_sensitive(False)
+        self._preview_btn.connect("clicked", lambda _b: self._show_preview(execute_action=False))
+        footer.append(self._preview_btn)
+
+        self._clean_btn = Gtk.Button(label="Clean selected")
+        self._clean_btn.add_css_class("purify-btn-danger")
+        self._clean_btn.set_sensitive(False)
+        self._clean_btn.connect("clicked", lambda _b: self._show_preview(execute_action=True))
+        footer.append(self._clean_btn)
+
+        self.append(footer)
+
+    def _selected_candidates(self) -> list[CleanupCandidate]:
+        return [
+            c
+            for c in self._candidates
+            if c.rule_id in self._checks and self._checks[c.rule_id].get_active()
+        ]
+
+    def _update_footer(self) -> None:
+        sel = self._selected_candidates()
+        est = sum(c.size_bytes for c in sel)
+        self._selection_lbl.set_label(
+            f"{len(sel)} item{'s' if len(sel) != 1 else ''} selected · {format_bytes(est)} estimated"
+        )
+        can_act = bool(sel) and not self._cleaning
+        self._preview_btn.set_sensitive(can_act)
+        self._clean_btn.set_sensitive(can_act)
+
+    def _select_low_risk(self) -> None:
+        for c in self._candidates:
+            chk = self._checks.get(c.rule_id)
+            if chk is not None:
+                chk.set_active(c.risk == "Low")
+        self._update_footer()
+
+    def _clear_selection(self) -> None:
+        for chk in self._checks.values():
+            chk.set_active(False)
+        self._update_footer()
+
+    def set_results(self, res: CleanerScanResult) -> None:
+        _clear_box(self._list_box)
+        self._candidates = list(res.candidates)
+        self._checks = {}
+        self._total_chip.set_label(f"{format_bytes(res.total_reclaimable_bytes)} detected")
+
+        if not res.candidates:
+            self._list_box.append(
+                make_empty_state(
+                    "emblem-ok-symbolic",
+                    "No cleanup candidates found.",
+                    "Approved cache directories are currently empty or absent.",
+                )
+            )
+            self._update_footer()
+            return
+
+        for cand in res.candidates:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.add_css_class("purify-row")
+
+            check = Gtk.CheckButton()
+            check.set_active(cand.selected_by_default)
+            check.set_valign(Gtk.Align.CENTER)
+            check.connect("toggled", lambda _c: self._update_footer())
+            self._checks[cand.rule_id] = check
+            row.append(check)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            col.set_hexpand(True)
+            title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name = Gtk.Label(label=cand.name, xalign=0)
+            title_row.append(name)
+            risk_variant = {"Low": "ok", "Moderate": "warn", "Review": "danger"}.get(cand.risk, "neutral")
+            title_row.append(make_chip(f"Risk: {cand.risk}", risk_variant))
+            if cand.requires_auth:
+                title_row.append(make_chip("Auth required", "info"))
+            col.append(title_row)
+
+            desc = Gtk.Label(label=f"{cand.description} {cand.consequence}", xalign=0)
+            desc.add_css_class("purify-brand-tagline")
+            desc.set_wrap(True)
+            col.append(desc)
+
+            path_lbl = Gtk.Label(label=f"{cand.path} · {cand.file_count:,} files", xalign=0)
+            path_lbl.add_css_class("purify-mono")
+            path_lbl.add_css_class("purify-muted")
+            col.append(path_lbl)
+            row.append(col)
+
+            size_lbl = Gtk.Label(label=format_bytes(cand.size_bytes), xalign=1)
+            size_lbl.add_css_class("purify-stat-value")
+            size_lbl.set_valign(Gtk.Align.CENTER)
+            row.append(size_lbl)
+
+            self._list_box.append(row)
+
+        self._update_footer()
+
+    def _show_preview(self, *, execute_action: bool) -> None:
+        selected = self._selected_candidates()
+        if not selected:
+            return
+        total = sum(c.size_bytes for c in selected)
+        needs_auth = any(c.requires_auth for c in selected)
+        lines = []
+        for c in selected:
+            auth_tag = " [auth required]" if c.requires_auth else ""
+            lines.append(f"• {c.name} ({format_bytes(c.size_bytes)}, Risk: {c.risk}){auth_tag}\n  {c.path}")
+        auth_note = (
+            "\n\nAdministrator authentication (pkexec) will be requested for system caches."
+            if needs_auth
+            else "\n\nRuns as your normal user account (no password required)."
+        )
+        dlg = Adw.AlertDialog.new(
+            f"{'Confirm cleanup' if execute_action else 'Cleanup preview'} — {format_bytes(total)}",
+            "\n".join(lines) + auth_note + "\n\nInstalled applications will remain installed.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("clean", f"Clean {len(selected)} item{'s' if len(selected) != 1 else ''}")
+        dlg.set_response_appearance("clean", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "clean":
+                self._start_cleanup(selected)
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self.get_root())
+
+    def _start_cleanup(self, selected: list[CleanupCandidate]) -> None:
+        self._cleaning = True
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._update_footer()
+        self._selection_lbl.set_label(f"Cleaning {len(selected)} item{'s' if len(selected) != 1 else ''}…")
+        threading.Thread(target=self._cleanup_worker, args=(selected,), daemon=True).start()
+
+    def _cleanup_worker(self, selected: list[CleanupCandidate]) -> None:
+        report = execute_cleanup(selected)
+        if self._history is not None:
+            res_label = (
+                "success"
+                if report.failed == 0 and report.cancelled == 0
+                else ("cancelled" if report.cancelled > 0 and report.succeeded == 0 else "failed")
+            )
+            errs = [i.error for i in report.items if i.error]
+            self._history.record(
+                operation_type="cleanup",
+                target=f"{len(report.items)} selected cache(s)",
+                result=res_label,
+                estimated_bytes=report.total_estimated_bytes,
+                actual_bytes=report.total_actual_bytes,
+                duration_seconds=report.duration_seconds,
+                error_summary="; ".join(errs[:2]),
+            )
+        GLib.idle_add(self._on_cleanup_done, report)
+
+    def _on_cleanup_done(self, report: CleanupExecutionReport) -> bool:
+        self._cleaning = False
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+
+        lines = [
+            f"Actual space reclaimed: {format_bytes(report.total_actual_bytes)}",
+            f"Estimated: {format_bytes(report.total_estimated_bytes)}",
+            f"Duration: {format_duration(report.duration_seconds)}",
+            f"Succeeded: {report.succeeded} · Failed: {report.failed} · Skipped: {report.skipped} · Cancelled: {report.cancelled}",
+        ]
+        for item in report.items:
+            if item.error:
+                lines.append(f"\n• {item.name}: {item.status} — {item.error}")
+            else:
+                lines.append(f"\n• {item.name}: {format_bytes(item.actual_bytes)} reclaimed")
+
+        dlg = Adw.AlertDialog.new("Cleanup complete", "\n".join(lines))
+        dlg.add_response("ok", "Done")
+        dlg.present(self.get_root())
+        self._on_scan()
+        return False
+
+
+class StoragePage(Gtk.ScrolledWindow):
+    """Storage breakdown with Cairo donut chart and folder summary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add_css_class("purify-scroll-clean")
+
+        container = _page_container()
+        self.set_child(container)
+        container.append(
+            make_page_header(
+                "Storage",
+                "Visual breakdown of your root filesystem using non-overlapping read-only measurements.",
+            )
+        )
+
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=28)
+        card.add_css_class("purify-card")
+
+        self._donut = StorageDonutChart(size=220)
+        card.append(self._donut)
+
+        self._legend = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._legend.set_hexpand(True)
+        self._legend.set_valign(Gtk.Align.CENTER)
+        self._legend.append(
+            make_empty_state(
+                "drive-harddisk-symbolic",
+                "Waiting for scan",
+                "Run a system scan on Overview to populate the storage chart.",
+            )
+        )
+        card.append(self._legend)
+        container.append(card)
+
+    def set_light_mode(self, is_light: bool) -> None:
+        self._donut.set_light_mode(is_light)
+
+    def apply_snapshot(self, snap: SystemOverviewSnapshot) -> None:
+        self._donut.set_data(
+            [(s.size_bytes, s.color_hex) for s in snap.breakdown if s.size_bytes > 0],
+            center_primary=f"{snap.disk.percent_used:.0f}%",
+            center_secondary=f"{format_bytes(snap.disk.used_bytes)} used",
+        )
+        _clear_box(self._legend)
+        for s in snap.breakdown:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.add_css_class("purify-row")
+            dot = Gtk.Box()
+            dot.add_css_class("purify-legend-dot")
+            dot.set_valign(Gtk.Align.CENTER)
+            prov = Gtk.CssProvider()
+            prov.load_from_string(f"box {{ background-color: {s.color_hex}; }}")
+            dot.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            row.append(dot)
+
+            lbl = Gtk.Label(label=s.label, xalign=0)
+            lbl.set_hexpand(True)
+            row.append(lbl)
+
+            sz = Gtk.Label(label=format_bytes(s.size_bytes), xalign=1)
+            sz.add_css_class("purify-tabular")
+            row.append(sz)
+            self._legend.append(row)
+
+
+class SimplePlaceholderPage(Gtk.ScrolledWindow):
+    """Honest, clean empty-state page for milestones still in progress."""
+
+    def __init__(self, title: str, subtitle: str, icon_name: str, empty_title: str, empty_body: str) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add_css_class("purify-scroll-clean")
+
+        container = _page_container()
+        self.set_child(container)
+        container.append(make_page_header(title, subtitle))
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.add_css_class("purify-card")
+        card.append(make_empty_state(icon_name, empty_title, empty_body))
+        container.append(card)
+
+
+class HistoryPage(Gtk.ScrolledWindow):
+    """Local SQLite operation history timeline."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add_css_class("purify-scroll-clean")
+
+        container = _page_container()
+        self.set_child(container)
+        container.append(
+            make_page_header(
+                "History",
+                "Privacy-respecting local log of scans and cleanup operations stored in SQLite.",
+            )
+        )
+        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._list_box.add_css_class("purify-list-box")
+        container.append(self._list_box)
+
+    def set_entries(self, entries: list[HistoryEntry]) -> None:
+        _clear_box(self._list_box)
+        if not entries:
+            self._list_box.append(
+                make_empty_state(
+                    "document-open-recent-symbolic",
+                    "No operations recorded yet",
+                    "Completed scans and cleanup actions will appear here.",
+                )
+            )
+            return
+        for e in entries:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.add_css_class("purify-row")
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_hexpand(True)
+            title = Gtk.Label(label=f"{e.operation_type.capitalize()} · {e.target}", xalign=0)
+            sub = Gtk.Label(label=format_timestamp(e.timestamp) + (f" · {e.error_summary}" if e.error_summary else ""), xalign=0)
+            sub.add_css_class("purify-brand-tagline")
+            col.append(title)
+            col.append(sub)
+            row.append(col)
+
+            variant = {"success": "ok", "scan": "info", "failed": "danger", "cancelled": "warn"}.get(e.result, "neutral")
+            row.append(make_chip(e.result.capitalize(), variant))
+            self._list_box.append(row)
+
+
+class SettingsPage(Gtk.ScrolledWindow):
+    """Settings page wired to live JSON preferences."""
+
+    def __init__(
+        self,
+        settings: PurifySettings,
+        *,
+        on_change: Callable[[PurifySettings], None],
+        on_uninstall_complete: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add_css_class("purify-scroll-clean")
+
+        self._settings = settings
+        self._on_change = on_change
+        self._on_uninstall_complete = on_uninstall_complete
+
+        container = _page_container()
+        self.set_child(container)
+        container.append(
+            make_page_header(
+                "Settings",
+                "Appearance, offline behavior, scanning scope, and local safety preferences.",
+            )
+        )
+
+        # Appearance group
+        app_group = Adw.PreferencesGroup(title="Appearance")
+        theme_row = Adw.ComboRow(title="Theme", subtitle="Switch between dark, light, or system theme")
+        theme_row.set_model(Gtk.StringList.new(["Dark", "Light", "System"]))
+        theme_map = {"dark": 0, "light": 1, "system": 2}
+        theme_row.set_selected(theme_map.get(settings.theme, 0))
+        theme_row.connect("notify::selected", self._on_theme_changed)
+        app_group.add(theme_row)
+
+        motion_row = Adw.SwitchRow(title="Reduced motion", subtitle="Disable smooth storage-bar animations")
+        motion_row.set_active(settings.reduced_motion)
+        motion_row.connect("notify::active", self._on_bool("reduced_motion"))
+        app_group.add(motion_row)
+        container.append(app_group)
+
+        # Scanning & Offline group
+        scan_group = Adw.PreferencesGroup(title="Scanning and Privacy")
+        offline_row = Adw.SwitchRow(title="Offline mode", subtitle="Never make network requests during scans or checks")
+        offline_row.set_active(settings.offline_mode)
+        offline_row.connect("notify::active", self._on_bool("offline_mode"))
+        scan_group.add(offline_row)
+
+        dev_row = Adw.SwitchRow(title="Include developer caches", subtitle="Scan npm, pip, Cargo, Gradle, Maven, and Playwright caches")
+        dev_row.set_active(settings.include_developer_caches)
+        dev_row.connect("notify::active", self._on_bool("include_developer_caches"))
+        scan_group.add(dev_row)
+
+        confirm_row = Adw.SwitchRow(title="Confirm all destructive actions", subtitle="Require preview and explicit confirmation before cleaning")
+        confirm_row.set_active(settings.confirm_destructive)
+        confirm_row.connect("notify::active", self._on_bool("confirm_destructive"))
+        scan_group.add(confirm_row)
+
+        trash_row = Adw.SwitchRow(title="Default to Trash", subtitle="Move user-level leftovers to Trash instead of deleting permanently")
+        trash_row.set_active(settings.default_to_trash)
+        trash_row.connect("notify::active", self._on_bool("default_to_trash"))
+        scan_group.add(trash_row)
+        container.append(scan_group)
+
+        # Uninstall group
+        app_manage_group = Adw.PreferencesGroup(title="Application")
+        paths = get_install_paths()
+        installed = is_installed(paths=paths)
+        subtitle = (
+            f"Installed standalone in {paths.app_dir}"
+            if installed
+            else "Running from source folder (no standalone install detected)"
+        )
+        self._uninstall_row = Adw.ActionRow(title="Uninstall PURIFY", subtitle=subtitle)
+        self._uninstall_btn = Gtk.Button(label="Uninstall…")
+        self._uninstall_btn.add_css_class("purify-btn-danger")
+        self._uninstall_btn.set_valign(Gtk.Align.CENTER)
+        self._uninstall_btn.set_sensitive(installed)
+        self._uninstall_btn.connect("clicked", self._confirm_uninstall)
+        self._uninstall_row.add_suffix(self._uninstall_btn)
+        app_manage_group.add(self._uninstall_row)
+        container.append(app_manage_group)
+
+    def _confirm_uninstall(self, _btn: Gtk.Button) -> None:
+        paths = get_install_paths()
+        dialog = Adw.AlertDialog.new(
+            "Uninstall PURIFY?",
+            "This removes the standalone PURIFY application, launcher, icon, and app-menu entry from your user profile:\n\n"
+            f"• {paths.app_dir}\n"
+            f"• {paths.launcher}\n"
+            f"• {paths.desktop_entry}\n"
+            f"• {paths.icon_file}",
+        )
+        check = Gtk.CheckButton(label="Also remove local settings and operation history")
+        check.set_margin_top(6)
+        dialog.set_extra_child(check)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("uninstall", "Uninstall")
+        dialog.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _on_response(dlg: Adw.AlertDialog, response: str) -> None:
+            if response != "uninstall":
+                return
+            remove_data = check.get_active()
+            removed, errors = uninstall_self(remove_user_data=remove_data, paths=paths)
+            if errors:
+                err_dlg = Adw.AlertDialog.new(
+                    "Uninstall completed with errors",
+                    "\n".join(errors),
+                )
+                err_dlg.add_response("ok", "Close")
+                err_dlg.present(self.get_root())
+                return
+            self._uninstall_btn.set_sensitive(False)
+            self._uninstall_row.set_subtitle(f"Uninstalled ({len(removed)} items removed). Closing…")
+            if self._on_uninstall_complete is not None:
+                self._on_uninstall_complete()
+
+        dialog.connect("response", _on_response)
+        dialog.present(self.get_root())
+
+    def _on_theme_changed(self, row: Adw.ComboRow, _pspec) -> None:
+        idx = row.get_selected()
+        self._settings.theme = ("dark", "light", "system")[idx]
+        self._on_change(self._settings)
+
+    def _on_bool(self, field_name: str):
+        def _handler(row: Adw.SwitchRow, _pspec) -> None:
+            setattr(self._settings, field_name, row.get_active())
+            self._on_change(self._settings)
+        return _handler

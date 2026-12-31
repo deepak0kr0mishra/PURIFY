@@ -1,0 +1,437 @@
+/* ============================================================================
+   PURIFY Design System — Dark & Light Semantic Tokens
+   Default Dark: #101217 / #15181E / #1B2028 / #65E6C4 / #7C9CFF
+   ============================================================================ */
+
+/* -------- Dark Theme (Default) -------- */
+window.purify-window {
+  background-color: #101217;
+  color: #F3F5F7;
+}
+
+.purify-sidebar {
+  background-color: #15181E;
+  border-right: 1px solid #2B323D;
+}
+
+.purify-brand-title {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #F3F5F7;
+}
+
+.purify-brand-tagline {
+  font-size: 11px;
+  color: #A0A8B5;
+}
+
+.purify-brand-dot {
+  background: linear-gradient(135deg, #65E6C4, #7C9CFF);
+  border-radius: 10px;
+  min-width: 34px;
+  min-height: 34px;
+}
+
+.purify-headerbar {
+  background-color: #101217;
+  border-bottom: 1px solid #232933;
+  box-shadow: none;
+}
+
+.purify-nav-list {
+  background-color: transparent;
+}
+
+.purify-nav-row {
+  border-radius: 10px;
+  margin: 2px 10px;
+  padding: 2px 6px;
+  min-height: 38px;
+  color: #A0A8B5;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.purify-nav-row:hover {
+  background-color: #1F252F;
+  color: #F3F5F7;
+}
+
+.purify-nav-row:selected {
+  background-color: #1B2028;
+  color: #65E6C4;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #65E6C4;
+}
+
+.purify-nav-section-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.10em;
+  color: #6E7787;
+  margin: 14px 18px 4px 18px;
+}
+
+.purify-page-title {
+  font-size: 26px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: #F3F5F7;
+}
+
+.purify-page-subtitle {
+  font-size: 13px;
+  color: #A0A8B5;
+}
+
+.purify-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #A0A8B5;
+}
+
+/* Cards */
+.purify-card {
+  background-color: #1B2028;
+  border: 1px solid #2B323D;
+  border-radius: 16px;
+  padding: 20px;
+}
+
+.purify-card-interactive {
+  background-color: #1B2028;
+  border: 1px solid #2B323D;
+  border-radius: 14px;
+  padding: 16px;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.purify-card-interactive:hover {
+  background-color: #252B35;
+  border-color: #3A4352;
+}
+
+.purify-hero-card {
+  background: linear-gradient(145deg, #1B2028 0%, #171D26 100%);
+  border: 1px solid #2E3746;
+  border-radius: 18px;
+  padding: 24px 26px;
+}
+
+.purify-hero-metric {
+  font-size: 32px;
+  font-weight: 750;
+  font-feature-settings: "tnum";
+  letter-spacing: -0.02em;
+  color: #F3F5F7;
+}
+
+.purify-hero-sub {
+  font-size: 14px;
+  font-feature-settings: "tnum";
+  color: #A0A8B5;
+}
+
+.purify-stat-value {
+  font-size: 22px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  color: #F3F5F7;
+}
+
+.purify-stat-label {
+  font-size: 12px;
+  color: #A0A8B5;
+}
+
+.purify-tabular {
+  font-feature-settings: "tnum";
+}
+
+.purify-mono {
+  font-family: monospace;
+  font-size: 12px;
+}
+
+.purify-accent {
+  color: #65E6C4;
+}
+
+.purify-accent-secondary {
+  color: #7C9CFF;
+}
+
+.purify-muted {
+  color: #A0A8B5;
+}
+
+/* Status Chips */
+.purify-chip {
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+
+.purify-chip-ok {
+  background-color: rgba(97, 220, 163, 0.14);
+  color: #61DCA3;
+  border: 1px solid rgba(97, 220, 163, 0.30);
+}
+
+.purify-chip-info {
+  background-color: rgba(124, 156, 255, 0.14);
+  color: #7C9CFF;
+  border: 1px solid rgba(124, 156, 255, 0.30);
+}
+
+.purify-chip-warn {
+  background-color: rgba(244, 198, 107, 0.14);
+  color: #F4C66B;
+  border: 1px solid rgba(244, 198, 107, 0.30);
+}
+
+.purify-chip-danger {
+  background-color: rgba(244, 119, 119, 0.14);
+  color: #F47777;
+  border: 1px solid rgba(244, 119, 119, 0.30);
+}
+
+.purify-chip-neutral {
+  background-color: rgba(160, 168, 181, 0.12);
+  color: #C7CED8;
+  border: 1px solid rgba(160, 168, 181, 0.22);
+}
+
+/* Buttons */
+button.purify-btn-primary {
+  background-color: #65E6C4;
+  color: #0D1117;
+  border-radius: 10px;
+  font-weight: 700;
+  padding: 8px 18px;
+  border: none;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+button.purify-btn-primary:hover {
+  background-color: #7BF0D0;
+}
+
+button.purify-btn-primary:disabled {
+  background-color: #26313E;
+  color: #6E7787;
+}
+
+button.purify-btn-secondary {
+  background-color: #252B35;
+  color: #F3F5F7;
+  border: 1px solid #353E4D;
+  border-radius: 10px;
+  font-weight: 600;
+  padding: 8px 16px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+button.purify-btn-secondary:hover {
+  background-color: #2E3643;
+  border-color: #465164;
+}
+
+button.purify-btn-secondary:disabled {
+  opacity: 0.48;
+}
+
+button.purify-btn-danger {
+  background-color: rgba(244, 119, 119, 0.16);
+  color: #F47777;
+  border: 1px solid rgba(244, 119, 119, 0.40);
+  border-radius: 10px;
+  font-weight: 700;
+  padding: 8px 16px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+button.purify-btn-danger:hover {
+  background-color: #F47777;
+  color: #101217;
+  border-color: #F47777;
+}
+
+button.purify-btn-danger:disabled {
+  opacity: 0.45;
+}
+
+/* List rows inside cards */
+.purify-row {
+  background-color: transparent;
+  padding: 12px 14px;
+  border-bottom: 1px solid #252B35;
+}
+
+.purify-row:last-child {
+  border-bottom: none;
+}
+
+.purify-row:hover {
+  background-color: #222832;
+}
+
+.purify-list-box {
+  background-color: #1B2028;
+  border: 1px solid #2B323D;
+  border-radius: 14px;
+}
+
+.purify-search {
+  background-color: #15181E;
+  border: 1px solid #2B323D;
+  border-radius: 10px;
+  color: #F3F5F7;
+  padding: 4px 10px;
+}
+
+.purify-search:focus-within {
+  border-color: #65E6C4;
+}
+
+.purify-legend-dot {
+  border-radius: 999px;
+  min-width: 10px;
+  min-height: 10px;
+}
+
+.purify-footer-bar {
+  background-color: #15181E;
+  border-top: 1px solid #2B323D;
+  padding: 12px 20px;
+}
+
+.purify-icon-badge {
+  background-color: #252B35;
+  border: 1px solid #323B48;
+  border-radius: 10px;
+  min-width: 36px;
+  min-height: 36px;
+}
+
+.purify-empty-icon {
+  color: #6E7787;
+}
+
+.purify-scroll-clean {
+  background-color: transparent;
+}
+
+/* -------- Light Theme Overrides -------- */
+window.purify-window.purify-light {
+  background-color: #F5F7FA;
+  color: #14181F;
+}
+
+window.purify-window.purify-light .purify-sidebar {
+  background-color: #EBEEF3;
+  border-right: 1px solid #D5DCE6;
+}
+
+window.purify-window.purify-light .purify-headerbar {
+  background-color: #F5F7FA;
+  border-bottom: 1px solid #DDE3EC;
+}
+
+window.purify-window.purify-light .purify-brand-title,
+window.purify-window.purify-light .purify-page-title,
+window.purify-window.purify-light .purify-hero-metric,
+window.purify-window.purify-light .purify-stat-value {
+  color: #14181F;
+}
+
+window.purify-window.purify-light .purify-brand-tagline,
+window.purify-window.purify-light .purify-page-subtitle,
+window.purify-window.purify-light .purify-section-title,
+window.purify-window.purify-light .purify-hero-sub,
+window.purify-window.purify-light .purify-stat-label,
+window.purify-window.purify-light .purify-muted {
+  color: #556070;
+}
+
+window.purify-window.purify-light .purify-card,
+window.purify-window.purify-light .purify-card-interactive,
+window.purify-window.purify-light .purify-list-box {
+  background-color: #FFFFFF;
+  border-color: #D9E0EA;
+}
+
+window.purify-window.purify-light .purify-hero-card {
+  background: linear-gradient(145deg, #FFFFFF 0%, #F0F4F9 100%);
+  border-color: #CFD8E5;
+}
+
+window.purify-window.purify-light .purify-card-interactive:hover,
+window.purify-window.purify-light .purify-row:hover {
+  background-color: #F2F5F9;
+}
+
+window.purify-window.purify-light .purify-row {
+  border-bottom-color: #E6EBF2;
+}
+
+window.purify-window.purify-light .purify-nav-row {
+  color: #4A5565;
+}
+
+window.purify-window.purify-light .purify-nav-row:hover {
+  background-color: #DFE4EC;
+  color: #14181F;
+}
+
+window.purify-window.purify-light .purify-nav-row:selected {
+  background-color: #FFFFFF;
+  color: #0E8F70;
+  box-shadow: inset 3px 0 0 #0E8F70;
+}
+
+window.purify-window.purify-light button.purify-btn-primary {
+  background-color: #10B98E;
+  color: #FFFFFF;
+}
+
+window.purify-window.purify-light button.purify-btn-primary:hover {
+  background-color: #0EA57F;
+}
+
+window.purify-window.purify-light button.purify-btn-secondary {
+  background-color: #FFFFFF;
+  color: #14181F;
+  border-color: #CBD5E1;
+}
+
+window.purify-window.purify-light button.purify-btn-secondary:hover {
+  background-color: #EDF2F7;
+}
+
+window.purify-window.purify-light .purify-search {
+  background-color: #FFFFFF;
+  border-color: #CBD5E1;
+  color: #14181F;
+}
+
+window.purify-window.purify-light .purify-footer-bar {
+  background-color: #EBEEF3;
+  border-top-color: #D5DCE6;
+}
+
+window.purify-window.purify-light .purify-icon-badge {
+  background-color: #F0F3F7;
+  border-color: #D9E0EA;
+}
+
+window.purify-window.purify-light .purify-accent {
+  color: #0E8F70;
+}
+
+window.purify-window.purify-light .purify-accent-secondary {
+  color: #4169E1;
+}
