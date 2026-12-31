@@ -12,6 +12,31 @@ curl -fsSL https://raw.githubusercontent.com/deepak0kr0mishra/PURIFY/main/script
 
 This installs any missing system dependencies (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `python3-apt`, `git`), copies PURIFY as a **standalone app** into `~/.local/share/purify/app`, adds the app-menu entry and icon, and cleans up the temp download folder.
 
+## Distro Compatibility
+
+| Distribution Family | Status | Notes |
+|---|---|---|
+| **Ubuntu, Linux Mint, Pop!_OS, Zorin, Debian** | Full support | One-command `bootstrap.sh` works out of the box. APT, Snap, Flatpak, residual configs, and updates all supported. |
+| **Fedora, Nobara, RHEL-based** | Partial support | GUI, Storage Explorer, Duplicate Finder, Cleaner (user/dev/browser caches, journal, Snap/Flatpak), and built-in Uninstall work. APT-specific features are gracefully skipped. |
+| **Arch, Manjaro, EndeavourOS** | Partial support | Same as Fedora — all user-level, storage, duplicate, journal, Snap, and Flatpak features work. `pacman`/`yay` integration is not yet included. |
+| **openSUSE, Void, NixOS, etc.** | Partial support | Works wherever Python 3.10+, GTK 4, and Libadwaita (`PyGObject`) are installed. |
+
+### Install on Fedora
+
+```bash
+sudo dnf install -y python3 python3-gobject gtk4 libadwaita git
+git clone --depth 1 https://github.com/deepak0kr0mishra/PURIFY.git /tmp/PURIFY && bash /tmp/PURIFY/scripts/install.sh && rm -rf /tmp/PURIFY
+```
+
+### Install on Arch / Manjaro / EndeavourOS
+
+```bash
+sudo pacman -S --needed python python-gobject gtk4 libadwaita git
+git clone --depth 1 https://github.com/deepak0kr0mishra/PURIFY.git /tmp/PURIFY && bash /tmp/PURIFY/scripts/install.sh && rm -rf /tmp/PURIFY
+```
+
+> **Note:** On non-Debian distros, `gio` (from `glib2`) is recommended for safe Move-to-Trash support, and `pkexec` (Polkit) is used for journal/Snap privileged actions.
+
 ## Features
 
 - **Overview Dashboard**: Real storage usage, animated segmented bar, installed app & package counts, and reclaimable estimate.
