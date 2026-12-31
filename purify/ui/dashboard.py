@@ -25,6 +25,7 @@ class DashboardPage(Gtk.ScrolledWindow):
         on_scan: Callable[[], None],
         on_review_cleanup: Callable[[], None],
         on_navigate: Callable[[str], None],
+        on_open_packages_filter: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -33,6 +34,7 @@ class DashboardPage(Gtk.ScrolledWindow):
         self._on_scan = on_scan
         self._on_review_cleanup = on_review_cleanup
         self._on_navigate = on_navigate
+        self._on_open_packages_filter = on_open_packages_filter
         self._has_valid_scan = False
 
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
@@ -146,10 +148,26 @@ class DashboardPage(Gtk.ScrolledWindow):
             ("largest_cache", "Largest cache", "—", "drive-harddisk-symbolic", "Run scan to measure", ""),
             ("last_cleanup", "Last cleanup", "None yet", "document-open-recent-symbolic", "Local history", ""),
         ]
+        card_actions: dict[str, Callable[[], None]] = {
+            "apps": lambda: self._on_navigate("applications"),
+            "packages": lambda: self._open_pkg_filter("All"),
+            "updates": lambda: self._on_navigate("updates"),
+            "autoremove": lambda: self._open_pkg_filter("Dependency candidates"),
+            "residuals": lambda: self._open_pkg_filter("Residual config"),
+            "duplicates": lambda: self._on_navigate("applications"),
+            "largest_cache": lambda: self._on_navigate("cleaner"),
+            "last_cleanup": lambda: self._on_navigate("history"),
+        }
         for key, label, val, icon, hint, accent in card_defs:
             card, v_lbl, h_lbl = make_stat_card(label, val, icon_name=icon, hint=hint, accent_class=accent)
+            btn = Gtk.Button()
+            btn.set_child(card)
+            btn.add_css_class("flat")
+            btn.add_css_class("purify-card-interactive")
+            btn.set_tooltip_text(f"Open {label}")
+            btn.connect("clicked", lambda _b, act=card_actions[key]: act())
             self._cards[key] = (v_lbl, h_lbl)
-            grid.append(card)
+            grid.append(btn)
         container.append(grid)
 
         # Storage Breakdown Card
@@ -176,6 +194,12 @@ class DashboardPage(Gtk.ScrolledWindow):
         self._breakdown_box.append(placeholder)
         bd_card.append(self._breakdown_box)
         container.append(bd_card)
+
+    def _open_pkg_filter(self, filter_name: str) -> None:
+        if self._on_open_packages_filter is not None:
+            self._on_open_packages_filter(filter_name)
+        else:
+            self._on_navigate("packages")
 
     def set_light_mode(self, is_light: bool) -> None:
         self._storage_bar.set_light_mode(is_light)

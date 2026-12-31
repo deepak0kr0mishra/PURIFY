@@ -78,6 +78,7 @@ class PurifyWindow(Adw.ApplicationWindow):
             on_scan=self.start_system_scan,
             on_review_cleanup=lambda: self.navigate("cleaner"),
             on_navigate=self.navigate,
+            on_open_packages_filter=self._open_packages_with_filter,
         )
         self._apps_page = ApplicationsPage(
             history=self._history,
@@ -142,6 +143,10 @@ class PurifyWindow(Adw.ApplicationWindow):
     def _schedule_initial_scan(self) -> bool:
         self.start_system_scan()
         return False
+
+    def _open_packages_with_filter(self, filter_name: str) -> None:
+        self._packages_page.set_filter(filter_name)
+        self.navigate("packages")
 
     def navigate(self, page_id: str) -> None:
         if self._stack.get_child_by_name(page_id) is not None:

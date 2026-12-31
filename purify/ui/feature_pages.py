@@ -556,11 +556,17 @@ class StorageExplorerPage(Gtk.ScrolledWindow):
                     drill.add_css_class("purify-btn-secondary")
                     drill.connect("clicked", lambda _b, p=child.path: self.scan_folder(p))
                     row.append(drill)
+                    gesture = Gtk.GestureClick.new()
+                    gesture.connect("released", lambda _g, _n, _x, _y, p=child.path: self.scan_folder(p))
+                    row.add_controller(gesture)
                 else:
                     show = Gtk.Button(label="Show")
                     show.add_css_class("purify-btn-secondary")
                     show.connect("clicked", lambda _b, p=child.path: open_in_file_manager(p))
                     row.append(show)
+                    gesture = Gtk.GestureClick.new()
+                    gesture.connect("released", lambda _g, _n, _x, _y, p=child.path: open_in_file_manager(p))
+                    row.add_controller(gesture)
                 self._folders_box.append(row)
 
         if not res.largest_files:
@@ -833,6 +839,10 @@ class UpdatesPage(Gtk.ScrolledWindow):
             upd_btn.add_css_class("purify-btn-secondary")
             upd_btn.connect("clicked", lambda _b, u=item: self._confirm_update(u))
             row.append(upd_btn)
+
+            gesture = Gtk.GestureClick.new()
+            gesture.connect("released", lambda _g, _n, _x, _y, u=item: self._confirm_update(u))
+            row.add_controller(gesture)
             self._list_box.append(row)
         return False
 

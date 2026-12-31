@@ -153,6 +153,13 @@ class ApplicationsPage(Gtk.Box):
             )
         )
 
+    def set_filter(self, filter_name: str) -> None:
+        options = ["All", "Protected", "Essential", "Upgradable", "Dependency candidates", "Residual config"]
+        if filter_name in options:
+            self._filter_dd.set_selected(options.index(filter_name))
+            self._filter = filter_name
+            self._render()
+
     def set_inventory(self, inv: InventorySnapshot) -> None:
         self._apps = list(inv.apps)
         self._render()
@@ -607,6 +614,7 @@ class PackagesPage(Gtk.Box):
             )
         )
         dd.connect("notify::selected", self._on_filter)
+        self._filter_dd = dd
         bar.append(dd)
         left.append(bar)
 
@@ -716,6 +724,13 @@ class PackagesPage(Gtk.Box):
         else:
             chip.set_label(format_bytes(pkg.installed_size_bytes))
             chip.add_css_class("purify-chip-neutral")
+
+    def set_filter(self, filter_name: str) -> None:
+        options = ["All", "Protected", "Essential", "Upgradable", "Dependency candidates", "Residual config"]
+        if filter_name in options:
+            self._filter_dd.set_selected(options.index(filter_name))
+            self._filter = filter_name
+            self._render()
 
     def set_inventory(self, inv: InventorySnapshot) -> None:
         self._packages = list(inv.packages)
@@ -1245,6 +1260,11 @@ class CleanerPage(Gtk.Box):
             size_lbl.set_valign(Gtk.Align.CENTER)
             row.append(size_lbl)
 
+            # Clicking anywhere on the row toggles its checkbox.
+            gesture = Gtk.GestureClick.new()
+            gesture.connect("released", lambda _g, _n, _x, _y, c=check: c.set_active(not c.get_active()))
+            row.add_controller(gesture)
+
             self._list_box.append(row)
 
         self._update_footer()
@@ -1449,21 +1469,44 @@ class HistoryPage(Gtk.ScrolledWindow):
             )
             return
         for e in entries:
+            row_btn = Gtk.Button()
+            row_btn.add_css_class("purify-row-btn")
+            row_btn.set_hexpand(True)
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            row.add_css_class("purify-row")
 
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             col.set_hexpand(True)
             title = Gtk.Label(label=f"{e.operation_type.capitalize()} · {e.target}", xalign=0)
             sub = Gtk.Label(label=format_timestamp(e.timestamp) + (f" · {e.error_summary}" if e.error_summary else ""), xalign=0)
             sub.add_css_class("purify-brand-tagline")
+            sub.set_ellipsize(3)
             col.append(title)
             col.append(sub)
             row.append(col)
 
             variant = {"success": "ok", "scan": "info", "failed": "danger", "cancelled": "warn"}.get(e.result, "neutral")
             row.append(make_chip(e.result.capitalize(), variant))
-            self._list_box.append(row)
+            row_btn.set_child(row)
+            row_btn.connect("clicked", lambda _b, entry=e: self._show_entry_details(entry))
+            self._list_box.append(row_btn)
+
+    def _show_entry_details(self, e: HistoryEntry) -> None:
+        actual = format_bytes(e.actual_bytes) if e.actual_bytes is not None else "—"
+        body = (
+            f"Operation ID: {e.operation_id}\n"
+            f"Type: {e.operation_type}\n"
+            f"Target: {e.target}\n"
+            f"Result: {e.result}\n"
+            f"Timestamp: {format_timestamp(e.timestamp)}\n"
+            f"Estimated: {format_bytes(e.estimated_bytes)}\n"
+            f"Actual reclaimed: {actual}\n"
+            f"Duration: {format_duration(e.duration_seconds)}"
+        )
+        if e.error_summary:
+            body += f"\n\nDetails:\n{e.error_summary}"
+        dlg = Adw.AlertDialog.new("Operation Details", body)
+        dlg.add_response("ok", "Close")
+        dlg.present(self.get_root())
 
 
 class SettingsPage(Gtk.ScrolledWindow):
